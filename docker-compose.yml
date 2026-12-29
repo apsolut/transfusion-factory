@@ -1,0 +1,51 @@
+# Transfusion Factory containers.
+#
+#   docker compose build
+#   docker compose --profile http up -d http     # MCP over Streamable HTTP on 127.0.0.1:${MCP_HTTP_PORT:-8765}
+#   docker compose run --rm -T stdio             # stdio MCP server (usually started by the MCP client instead)
+#
+# Put your repos under ${REPOS_DIR:-./repos}; inside the container they are /repos/<name>.
+# Secrets go in .env (copy .env.example); never commit .env.
+
+name: transfusion-factory
+
+x-factory: &factory
+  image: transfusion-factory
+  build:
+    context: .
+    args:
+      BLOOD_VERSION: "0.0.26"
+  env_file:
+    - path: .env
+      required: false
+  volumes:
+    - ${REPOS_DIR:-./repos}:/repos
+    - factory-data:/data
+    # Optional: reuse agent logins instead of API keys (uncomment; paths are on the host).
+    # - ~/.claude:/home/node/.claude
+    # - ~/.claude.json:/home/node/.claude.json
+    # - ~/.gemini:/home/node/.gemini
+
+services:
+  # Mode A: stdio MCP. The MCP client runs `docker compose run --rm -T stdio`
+  # or plain `docker run -i --rm ...`.
+  stdio:
+    <<: *factory
+    profiles: ["stdio"]
+    stdin_open: true
+    command: ["mcp", "--db", "/data/factory.db", "--pack", "/app/packs/default.toml", "--config", "/app/factory.toml"]
+
+  # Mode B: Streamable HTTP MCP at http://127.0.0.1:${MCP_HTTP_PORT:-8765}/transfusion-factory/mcp
+  # Requires MCP_AUTH_TOKEN (min 16 chars); refuses to start without it.
+  # One long-lived blood_factory process serves every HTTP session and shares /data/factory.db.
+  http:
+    <<: *factory
+    profiles: ["http"]
+    command: ["http"]
+    ports:
+      # Bound to localhost only. Do not change this to 0.0.0.0.
+      - "127.0.0.1:${MCP_HTTP_PORT:-8765}:8765"
+    restart: unless-stopped
+
+volumes:
+  factory-data:

@@ -1,0 +1,13 @@
+.git
+.gitignore
+blood_factory
+*.db
+*.db-*
+demo-run/
+.factory-worktrees/
+audits/
+.env
+.env.*
+!.env.example
+node_modules/
+repos/

@@ -1,0 +1,17 @@
+{
+  "port": 8765,
+  "host": "0.0.0.0",
+  "healthEndpoint": ["/healthz"],
+  "logLevel": "info",
+  "mcpServers": {
+    "transfusion-factory": {
+      "command": "/app/blood_factory",
+      "args": ["mcp", "--db", "/data/factory.db", "--pack", "/app/packs/default.toml", "--config", "/app/factory.toml"],
+      "outputTransport": "streamableHttp",
+      "stateful": true,
+      "processSharing": "all",
+      "maxProcesses": 1,
+      "streamableHttpPath": "/mcp"
+    }
+  }
+}

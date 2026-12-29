@@ -220,3 +220,139 @@ Round-2 guard checks (`scripts/guard_smoke.sh`, plus `src/guard_tests.blood`): `
 - **Monotonic clock timestamps:** Ledger `at_ms` timestamps come from Blood's monotonic `std.sys.Clock.now()` (system uptime, not wall-clock Unix epoch).
 - **No automatic crash-resume:** A leftover worktree from an interrupted build is removed when the same story's build is started again (`factory_build_start` or CLI `resume`), but mid-attempt resume from SQLite is not implemented; `resume` restarts the build loop from a fresh worktree.
 - **`blood lint` advisories:** `blood lint` reports advisory `unmarked_copy`, `needless_clone`, and `unwired_export` (for verify-only helpers) notices; zero compiler errors.
+
+---
+
+## Docker
+
+The image runs the factory with everything it needs (Blood-built `blood_factory`, git, python3, coreutils, Node 24, the `claude` CLI, the `agy` CLI and the supergateway bridge), so it works the same on Windows (Docker Desktop), macOS and Linux. It runs as the non-root user `node` (uid 1000).
+
+| Path in container | Purpose |
+|---|---|
+| `/app` | `blood_factory`, `packs/default.toml`, `factory.toml` (working directory) |
+| `/repos` | Your git repos, bind-mounted from the host. Use `/repos/<name>` as `repo_path` / `--repo`. |
+| `/data` | SQLite ledger, `/data/factory.db` (named volume `factory-data`) |
+
+The image sets `git config --system safe.directory '*'`, because bind-mounted repos (especially from Windows through Docker Desktop) are owned by a different user and git would otherwise refuse them with "dubious ownership". It also sets a default commit identity (`transfusion-factory <factory@localhost>`) for the factory's worktree commits.
+
+### Windows / Docker Desktop quick start
+
+```powershell
+git clone https://github.com/apsolut/transfusion-factory.git
+cd transfusion-factory
+copy .env.example .env        # then edit .env (token, REPOS_DIR, agent keys)
+docker build -t transfusion-factory .
+```
+
+### Mode A: stdio MCP (client starts the container)
+
+```bash
+docker run -i --rm -v <repos>:/repos -v factory-data:/data transfusion-factory mcp --db /data/factory.db --pack /app/packs/default.toml
+```
+
+Windows (Claude Code `.mcp.json` / Cursor `.cursor/mcp.json`), repos in `C:\code`:
+
+```json
+{
+  "mcpServers": {
+    "transfusion-factory": {
+      "command": "docker",
+      "args": [
+        "run", "-i", "--rm",
+        "-v", "C:\\code:/repos",
+        "-v", "factory-data:/data",
+        "--env-file", "C:\\code\\transfusion-factory\\.env",
+        "transfusion-factory",
+        "mcp", "--db", "/data/factory.db", "--pack", "/app/packs/default.toml"
+      ]
+    }
+  }
+}
+```
+
+Linux / macOS:
+
+```json
+{
+  "mcpServers": {
+    "transfusion-factory": {
+      "command": "docker",
+      "args": [
+        "run", "-i", "--rm",
+        "-v", "/home/you/code:/repos",
+        "-v", "factory-data:/data",
+        "--env-file", "/home/you/code/transfusion-factory/.env",
+        "transfusion-factory",
+        "mcp", "--db", "/data/factory.db", "--pack", "/app/packs/default.toml"
+      ]
+    }
+  }
+}
+```
+
+`--env-file` is only needed when the factory itself should call the agent CLIs (autonomous builds). Leave it out if the MCP client drives the gates itself. Each `docker run -i` is one stdio server process; do not run two stdio containers against the same ledger volume at the same time, use Mode B instead when several clients need access.
+
+### Mode B: MCP over Streamable HTTP (bearer token, localhost only)
+
+```powershell
+copy .env.example .env
+# set MCP_AUTH_TOKEN in .env, e.g. from:  openssl rand -hex 32   (or any random 32+ char string)
+docker compose --profile http up -d --build
+docker compose logs http
+```
+
+- Endpoint: `http://127.0.0.1:8765/transfusion-factory/mcp` (port from `MCP_HTTP_PORT`).
+- Every request must send `Authorization: Bearer <MCP_AUTH_TOKEN>` (or `X-API-Key: <MCP_AUTH_TOKEN>`). Without it the server answers `401`.
+- The container refuses to start if `MCP_AUTH_TOKEN` is unset or shorter than 16 characters.
+- Health check (no token needed): `GET /healthz`.
+
+Client config for HTTP (Claude Code):
+
+```json
+{
+  "mcpServers": {
+    "transfusion-factory": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/transfusion-factory/mcp",
+      "headers": { "Authorization": "Bearer ${MCP_AUTH_TOKEN}" }
+    }
+  }
+}
+```
+
+**How it works and concurrency.** HTTP is served by [supergateway](https://github.com/supercorp-ai/supergateway) 4.5.0 (MIT, actively maintained), a stdio-to-Streamable-HTTP bridge with built-in bearer/API-key auth. By default a bridge starts one stdio server per session. `docker/supergateway.json` sets stateful Streamable HTTP with `"processSharing": "all"` and `"maxProcesses": 1`, so **one long-lived `blood_factory mcp` process serves every HTTP session** and is the only writer of `/data/factory.db`. It handles requests one at a time, so concurrent clients are serialized safely. If that process exits, the gateway restarts it.
+
+Stop it with `docker compose --profile http down`.
+
+### Other commands in the container
+
+```bash
+docker run --rm -v C:\code:/repos -v factory-data:/data --env-file .env transfusion-factory run --repo /repos/my-app --story-id S-1 --request "..."
+docker run --rm -v factory-data:/data transfusion-factory approve --db /data/factory.db --story-id S-1 --actor human
+docker run --rm -v C:\code:/repos -v factory-data:/data transfusion-factory resume --repo /repos/my-app --story-id S-1 --db /data/factory.db
+docker run --rm transfusion-factory demo /tmp/demo 2
+docker run --rm transfusion-factory claude --version
+```
+
+The entrypoint passes `mcp`, `http`, `run`, `approve`, `unblock`, `resume` and `demo` to the factory; anything else runs as a shell command.
+
+### Environment variables
+
+| Variable | Used for |
+|---|---|
+| `MCP_AUTH_TOKEN` | Required for HTTP mode. Bearer token clients must send. Min 16 characters. |
+| `MCP_HTTP_PORT` | Host port for HTTP mode (default `8765`), bound to `127.0.0.1`. |
+| `REPOS_DIR` | Host folder mounted at `/repos` by compose (default `./repos`). |
+| `ANTHROPIC_API_KEY` | Claude Code auth for discovery, reuse audit, architect and coder roles. |
+| `CLAUDE_CODE_OAUTH_TOKEN` | Alternative Claude auth from `claude setup-token`. |
+| `GEMINI_API_KEY` | Antigravity CLI (`agy`) auth for the reviewer role. |
+
+No secrets are baked into the image. Agent auth comes only from env vars (`.env`, which is gitignored) or from mounted config dirs (`~/.claude`, `~/.gemini`; commented out in `docker-compose.yml`).
+
+**Reviewer CLI is configurable.** `agy` is installed with Google's official installer. To use another reviewer, edit `factory.toml` (`[roles.reviewer] cli = ...`) and mount it: `-v ./factory.toml:/app/factory.toml:ro`, or build without agy with `--build-arg INSTALL_AGY=0`.
+
+### Security
+
+- The coder role runs `claude --dangerously-skip-permissions` with full permissions inside the mounted repos. Only mount folders you are willing to let an agent modify.
+- Keep HTTP mode on localhost (compose binds `127.0.0.1` only) or behind Cloudflare Access, always with the token. **Never expose it publicly.** The bridge speaks plain HTTP; any remote access must go through a TLS tunnel or proxy such as Cloudflare.
+- Anyone holding `MCP_AUTH_TOKEN` can drive the factory, so treat it like a password.

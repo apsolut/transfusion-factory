@@ -305,9 +305,9 @@ If a story is left in **Build**, for example because `main` was dirty, clean up 
 
 There is also `./blood_factory demo`, a quick local demo of the parallel worker pool and worktree build kernel.
 
-### Door 3: Docker (coming soon)
+### Door 3: Docker
 
-Docker packaging is being built now. The plan is one image that carries the factory and its tools, so it runs the same way on Windows, macOS and Linux:
+One image carries the factory and its tools, so it runs the same way on Windows (Docker Desktop), macOS and Linux. See the [Docker section in README.md](README.md#docker) for the exact commands:
 
 ```mermaid
 flowchart LR
@@ -319,11 +319,9 @@ flowchart LR
     S --> K["Same gates, same ledger"]
     H --> K
 
-    classDef soon fill:#13243a,stroke:#60a5fa,color:#dbeafe,stroke-dasharray:5 4
-    class I,S,H soon
 ```
 
-Exact commands will be added here once the Dockerfile lands. Because the coder agent works with full permissions inside the repo, any network endpoint must stay token-protected and off the public internet.
+Commands are in the [README Docker section](README.md#docker). Because the coder agent works with full permissions inside the repo, any network endpoint must stay token-protected and off the public internet.
 
 ---
 

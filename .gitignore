@@ -5,3 +5,5 @@
 *.db-journal
 demo-run/
 .factory-worktrees/
+.env
+repos/
