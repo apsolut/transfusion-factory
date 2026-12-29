@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "transfusion-factory": {
+      "command": "docker",
+      "args": [
+        "run", "-i", "--rm",
+        "-v", "C:\\code:/repos",
+        "-v", "factory-data:/data",
+        "transfusion-factory",
+        "mcp", "--db", "/data/factory.db", "--pack", "/app/packs/default.toml", "--config", "/app/factory.toml"
+      ]
+    }
+  }
+}

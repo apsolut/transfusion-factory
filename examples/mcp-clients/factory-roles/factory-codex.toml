@@ -1,0 +1,47 @@
+# Example factory.toml using OpenAI Codex CLI as the coder (and optional planner)
+# while keeping Google Antigravity CLI (agy) as an independent adversarial reviewer.
+#
+# No Blood code changes are needed: src/agents.blood runs `<cli> <...args> "<prompt>"`
+# and extracts the fenced ```json ... ``` block from stdout.
+#
+# Prerequisites:
+#   1. Codex CLI is NOT pre-installed in the default Docker image.
+#      Either run natively/in WSL where `codex` is installed, OR add this line to Dockerfile
+#      alongside @anthropic-ai/claude-code:
+#        npm install -g @openai/codex
+#   2. Set OPENAI_API_KEY in .env (and GEMINI_API_KEY for agy).
+#   3. Pass --config /app/examples/mcp-clients/factory-roles/factory-codex.toml (or copy over factory.toml).
+#
+# Flags verified against `codex exec --help` (codex-cli 0.180.0).
+
+[defaults]
+timeout_sec = 300
+
+[roles.discovery]
+cli = "codex"
+args = ["exec", "--sandbox", "read-only", "--color", "never"]
+timeout_sec = 180
+
+[roles.reuse_audit]
+cli = "codex"
+args = ["exec", "--sandbox", "read-only", "--color", "never"]
+timeout_sec = 180
+
+[roles.architect]
+cli = "codex"
+args = ["exec", "--sandbox", "read-only", "--color", "never"]
+timeout_sec = 180
+
+[roles.coder]
+cli = "codex"
+# Inside the Docker container (already sandboxed), bypass interactive prompts:
+args = ["exec", "--dangerously-bypass-approvals-and-sandbox", "--color", "never"]
+# If running directly on your host OS instead of Docker, prefer:
+# args = ["exec", "--sandbox", "workspace-write", "--approve-for-me", "--color", "never"]
+timeout_sec = 300
+
+[roles.reviewer]
+# Keep a different model family for adversarial review!
+cli = "agy"
+args = ["--mode", "plan", "-p"]
+timeout_sec = 240

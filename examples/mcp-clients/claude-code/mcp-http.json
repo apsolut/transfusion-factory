@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "transfusion-factory": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/transfusion-factory/mcp",
+      "headers": {
+        "Authorization": "Bearer REPLACE_WITH_YOUR_MCP_AUTH_TOKEN"
+      }
+    }
+  }
+}

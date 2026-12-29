@@ -1,0 +1,13 @@
+# Paste into %USERPROFILE%\.codex\config.toml (Windows) or ~/.codex/config.toml (macOS/Linux)
+# Or run:
+#   codex mcp add transfusion-factory -- docker run -i --rm -v C:\code:/repos -v factory-data:/data transfusion-factory mcp --db /data/factory.db --pack /app/packs/default.toml --config /app/factory.toml
+
+[mcp_servers.transfusion-factory]
+command = "docker"
+args = [
+  "run", "-i", "--rm",
+  "-v", 'C:\code:/repos',
+  "-v", "factory-data:/data",
+  "transfusion-factory",
+  "mcp", "--db", "/data/factory.db", "--pack", "/app/packs/default.toml", "--config", "/app/factory.toml"
+]

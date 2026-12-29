@@ -1,0 +1,20 @@
+# Paste into %USERPROFILE%\.grok\config.toml (Windows) or ~/.grok/config.toml (macOS/Linux)
+# Docs: https://x.ai/docs/build/features/mcp-servers
+# Choose ONE of the two blocks below.
+
+# --- Option A: HTTP mode (recommended; start container with: docker compose --profile http up -d) ---
+# Set $env:MCP_AUTH_TOKEN in PowerShell; Grok expands ${MCP_AUTH_TOKEN} at load time.
+[mcp_servers.transfusion-factory]
+url = "http://127.0.0.1:8765/transfusion-factory/mcp"
+headers = { Authorization = "Bearer ${MCP_AUTH_TOKEN}" }
+
+# --- Option B: Stdio mode (comment out Option A above if using this) ---
+# [mcp_servers.transfusion-factory]
+# command = "docker"
+# args = [
+#   "run", "-i", "--rm",
+#   "-v", 'C:\code:/repos',
+#   "-v", "factory-data:/data",
+#   "transfusion-factory",
+#   "mcp", "--db", "/data/factory.db", "--pack", "/app/packs/default.toml", "--config", "/app/factory.toml"
+# ]

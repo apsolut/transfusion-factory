@@ -1,6 +1,8 @@
 # Blood Factory (`blood_factory`)
 
-👀 **New here? Start with [HOW.md](HOW.md), a visual guide to what this is and how it works.**
+👀 **New here?**
+- **[GETTING-STARTED.md](GETTING-STARTED.md)** — true beginner step-by-step setup guide (Windows / Docker + Claude Code, Codex, Agy, Grok) with ready configs in [`examples/mcp-clients/`](examples/mcp-clients/).
+- **[HOW.md](HOW.md)** — visual guide to what Transfusion Factory is and how the gates work.
 
 A formally verified software factory and SDLC harness written in **Anomaly's Blood** (`blood 0.0.26`), shipping as a single native binary with six modes:
 

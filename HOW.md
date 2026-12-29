@@ -7,6 +7,8 @@
 It is one binary of about 6,800 lines of Blood. It keeps its records in a SQLite file (the *ledger*). It talks to AI models only by calling the `claude` and `agy` command-line tools that are already installed on your machine.
 
 > ⚠️ **Experiment, not production.** Blood is pre-alpha. Transfusion Factory is a lab project for trying out gated, agent-driven development. Don't rely on it for critical systems.
+>
+> 🚀 **Ready to install and connect your AI tool?** Follow the step-by-step beginner guide in **[GETTING-STARTED.md](GETTING-STARTED.md)** (Windows, Docker, Claude Code, Codex, Agy, and Grok).
 
 ---
 
@@ -378,4 +380,4 @@ Every blocking issue was fixed before the next round. Three small rollback edge 
 
 ---
 
-For flags, guards and known limitations in full, see the [README](README.md).
+Ready to set it up on your PC? Start with **[GETTING-STARTED.md](GETTING-STARTED.md)** and the ready-made configs in [`examples/mcp-clients/`](examples/mcp-clients/). For flags, guards and known limitations in full, see the [README](README.md).

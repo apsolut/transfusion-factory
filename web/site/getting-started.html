@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Beginner Setup Guide — Transfusion Factory</title>
+  <meta name="description" content="True beginner step-by-step guide to running Transfusion Factory in Docker on Windows and connecting Claude Code, OpenAI Codex, Agy (Antigravity CLI), or Grok." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23f43f5e' d='M16 3C16 3 6 14.5 6 21a10 10 0 0 0 20 0C26 14.5 16 3 16 3z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./styles.css" />
+  <style>
+    .guide-wrap { max-width: 920px; margin: 0 auto; }
+    .guide-card {
+      background: var(--surface, #111827);
+      border: 1px solid var(--border, rgba(148,163,184,0.18));
+      border-radius: 14px;
+      padding: 24px 26px;
+      margin-bottom: 22px;
+    }
+    .step-badge {
+      display: inline-block;
+      font-size: 0.74rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent, #fb7185);
+      background: rgba(244,63,94,0.12);
+      border: 1px solid rgba(244,63,94,0.3);
+      border-radius: 999px;
+      padding: 3px 10px;
+      margin-bottom: 10px;
+    }
+    .guide-card h2, .guide-card h3 { margin-top: 0; }
+    .guide-card p, .guide-card li { color: var(--text-muted, #cbd5e1); line-height: 1.65; }
+    .guide-card strong { color: var(--text, #f8fafc); }
+    .code-wrap { position: relative; margin: 12px 0 16px; }
+    .code-wrap pre {
+      background: #070b14;
+      border: 1px solid rgba(148,163,184,0.2);
+      border-radius: 10px;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-size: 0.86rem;
+      line-height: 1.55;
+      color: #e2e8f0;
+      margin: 0;
+    }
+    .copy-btn {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      background: rgba(30,41,59,0.92);
+      color: #cbd5e1;
+      border: 1px solid rgba(148,163,184,0.28);
+      border-radius: 6px;
+      padding: 4px 9px;
+      font-size: 0.74rem;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: rgba(51,65,85,0.95); color: #fff; }
+    .checkpoint {
+      background: rgba(16,185,129,0.08);
+      border-left: 3px solid #34d399;
+      border-radius: 0 8px 8px 0;
+      padding: 12px 16px;
+      margin-top: 14px;
+      font-size: 0.92rem;
+    }
+    .checkpoint strong { color: #6ee7b7; }
+    .warn-box {
+      background: rgba(245,158,11,0.09);
+      border-left: 3px solid #fbbf24;
+      border-radius: 0 8px 8px 0;
+      padding: 12px 16px;
+      margin: 14px 0;
+      font-size: 0.92rem;
+    }
+    .warn-box strong { color: #fcd34d; }
+    .guide-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 14px 0;
+      font-size: 0.9rem;
+    }
+    .guide-table th, .guide-table td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid rgba(148,163,184,0.16);
+      color: var(--text-muted, #cbd5e1);
+    }
+    .guide-table th { color: var(--text, #f8fafc); font-weight: 600; background: rgba(15,23,42,0.5); }
+    .ab-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-top: 14px; }
+    .ab-box {
+      background: rgba(7,11,20,0.65);
+      border: 1px solid rgba(148,163,184,0.2);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .ab-box h3 { font-size: 1rem; margin-bottom: 8px; }
+    .pill-ok {
+      display: inline-block;
+      font-size: 0.72rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(16,185,129,0.15);
+      color: #6ee7b7;
+      border: 1px solid rgba(52,211,153,0.3);
+    }
+    .pill-doc {
+      display: inline-block;
+      font-size: 0.72rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(56,189,248,0.14);
+      color: #7dd3fc;
+      border: 1px solid rgba(56,189,248,0.3);
+    }
+    .trouble-item { border-top: 1px solid rgba(148,163,184,0.14); padding-top: 14px; margin-top: 14px; }
+    .trouble-item:first-of-type { border-top: 0; padding-top: 0; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="./">
+        <span class="brand-drop" aria-hidden="true"></span>
+        <span>Transfusion Factory</span>
+      </a>
+      <nav class="nav-links" aria-label="Guide">
+        <a href="./">← Live Demo</a>
+        <a href="#pick">Pick your tool</a>
+        <a href="#steps">Steps 1–5</a>
+        <a href="#connect">Connect AI</a>
+        <a href="#roles">Factory roles</a>
+        <a href="#troubleshooting">Troubleshooting</a>
+      </nav>
+      <span class="badge-private">Beginner Guide<span class="hide-xs"> · Windows + Docker</span></span>
+    </div>
+  </header>
+
+  <main class="container" style="padding-top:40px;padding-bottom:64px">
+    <div class="guide-wrap">
+      <div class="eyebrow">Step-by-Step · Zero Jargon Assumed</div>
+      <h1 style="margin-top:6px">Getting Started with Transfusion Factory</h1>
+      <p class="lead" style="margin-bottom:28px">
+        Go from a brand-new Windows PC to a running Docker factory connected to <strong>Claude Code</strong>, <strong>OpenAI Codex CLI</strong>, <strong>Agy (Google Antigravity CLI)</strong>, or <strong>Grok</strong>. Every step ends with a <em>"You should see..."</em> checkpoint.
+      </p>
+
+      <!-- WHICH PATH -->
+      <div class="guide-card" id="pick">
+        <div class="step-badge">Start here</div>
+        <h2>Which path should I pick?</h2>
+        <p>Follow <strong>Steps 1–5</strong> once on your PC, then jump straight to your AI tool in <strong>Step 6</strong>:</p>
+        <div style="overflow-x:auto">
+          <table class="guide-table">
+            <thead>
+              <tr><th>Your AI tool</th><th>Best mode</th><th>Section</th><th>Verification</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Claude Code</strong></td><td>HTTP (or stdio)</td><td><a href="#claude">Step 6A</a></td><td><span class="pill-ok">Live-verified</span></td></tr>
+              <tr><td><strong>OpenAI Codex CLI</strong></td><td>HTTP (or stdio)</td><td><a href="#codex">Step 6B</a></td><td><span class="pill-ok">CLI &amp; config verified</span></td></tr>
+              <tr><td><strong>Agy (Antigravity CLI)</strong></td><td>HTTP (or stdio)</td><td><a href="#agy">Step 6C</a></td><td><span class="pill-ok">CLI &amp; config verified</span></td></tr>
+              <tr><td><strong>Grok CLI (xAI)</strong></td><td>HTTP (or stdio)</td><td><a href="#grok-cli">Step 6D</a></td><td><span class="pill-doc">Official xAI docs</span></td></tr>
+              <tr><td><strong>Grok Bot (Cloud)</strong></td><td>HTTP + Cloudflare Tunnel</td><td><a href="#grok-bot">Step 6E</a></td><td><span class="pill-doc">Advanced / Cloud</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p style="font-size:0.88rem;margin-bottom:0">
+          <strong>Quick jargon translator:</strong> <strong>PowerShell</strong> = Windows command window · <strong>Git</strong> = downloads code folders · <strong>Docker</strong> = runs Linux inside a safe box on Windows · <strong>MCP</strong> = standard plug that gives AI tools access to the factory's 12 gate tools · <strong>stdio vs HTTP</strong> = private per-window container vs one always-on local server at <code>127.0.0.1:8765</code> protected by a secret password (bearer token).
+        </p>
+      </div>
+
+      <!-- TWO DIRECTIONS -->
+      <div class="guide-card" id="directions">
+        <div class="step-badge">Important concept</div>
+        <h2>Two different directions (don't mix these up!)</h2>
+        <div class="ab-grid">
+          <div class="ab-box" style="border-color:rgba(52,211,153,0.35)">
+            <h3 style="color:#6ee7b7">Direction A: Your AI drives the factory</h3>
+            <p style="margin:0;font-size:0.9rem">Claude Code, Codex, Agy, or Grok connects as an <strong>MCP client</strong> and calls the factory's 12 tools (create story, submit Discovery/Reuse/Architecture, check status). <strong>Needs zero API keys in <code>.env</code>.</strong></p>
+          </div>
+          <div class="ab-box" style="border-color:rgba(244,63,94,0.35)">
+            <h3 style="color:#fda4af">Direction B: The factory drives AI CLIs</h3>
+            <p style="margin:0;font-size:0.9rem">During autonomous builds (<code>run</code> / <code>factory_build_start</code>), the factory spawns headless CLIs from <code>factory.toml</code> (default: <code>claude</code> to plan/code, <code>agy</code> to review). <strong>This</strong> is when <code>.env</code> needs API keys.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- STEPS 1-5 -->
+      <div id="steps">
+        <div class="guide-card">
+          <div class="step-badge">Step 1</div>
+          <h2>Install Docker Desktop on Windows</h2>
+          <ol>
+            <li>Download <strong>Docker Desktop for Windows</strong> from <a href="https://www.docker.com/products/docker-desktop/" target="_blank" rel="noopener noreferrer">docker.com/products/docker-desktop</a>.</li>
+            <li>Run the installer and leave <strong>"Use WSL 2 instead of Hyper-V"</strong> checked. Restart Windows when asked.</li>
+            <li>Open <strong>Docker Desktop</strong> from the Start menu and wait until the bottom-left bar says <strong>Engine running</strong> (green).</li>
+            <li>Press the <strong>Windows key</strong>, type <code>PowerShell</code>, press <strong>Enter</strong>, and paste (right-click or <code>Ctrl+V</code>):</li>
+          </ol>
+          <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>docker --version
+docker run --rm hello-world</code></pre></div>
+          <div class="checkpoint"><strong>You should see:</strong> <code>Docker version ...</code> and <code>Hello from Docker!</code></div>
+        </div>
+
+        <div class="guide-card">
+          <div class="step-badge">Step 2</div>
+          <h2>Install Git for Windows</h2>
+          <ol>
+            <li>Download <strong>64-bit Git for Windows</strong> from <a href="https://git-scm.com/download/win" target="_blank" rel="noopener noreferrer">git-scm.com/download/win</a> and click <strong>Next</strong> through the defaults.</li>
+            <li><strong>Close and reopen PowerShell</strong>, then test:</li>
+          </ol>
+          <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>git --version</code></pre></div>
+          <div class="checkpoint"><strong>You should see:</strong> <code>git version 2.xx.x.windows.1</code></div>
+        </div>
+
+        <div class="guide-card">
+          <div class="step-badge">Step 3</div>
+          <h2>Get the Transfusion Factory files</h2>
+          <p><code>apsolut/transfusion-factory</code> is currently a private GitHub repo (ask Alek for an invite, or unzip a copy into <code>C:code	ransfusion-factory</code>). Once you have access:</p>
+          <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>mkdir C:code -Force
+cd C:code
+git clone https://github.com/apsolut/transfusion-factory.git
+cd C:code	ransfusion-factory</code></pre></div>
+          <div class="checkpoint"><strong>You should see:</strong> <code>dir docker-compose.yml</code> lists <code>docker-compose.yml</code>.</div>
+        </div>
+
+        <div class="guide-card">
+          <div class="step-badge">Step 4</div>
+          <h2>Create your <code>.env</code> settings file</h2>
+          <p>Copy the template and generate a random 64-character secret token in PowerShell:</p>
+          <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>copy .env.example .env
+[Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLower()
+notepad .env</code></pre></div>
+          <p>Paste your generated token into <code>.env</code> and set <code>REPOS_DIR</code>, then save (<code>Ctrl+S</code>):</p>
+          <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>MCP_AUTH_TOKEN=paste_your_64_char_random_token_here
+MCP_HTTP_PORT=8765
+REPOS_DIR=C:code</code></pre></div>
+          <p style="font-size:0.88rem">Leave <code>ANTHROPIC_API_KEY</code> / <code>CLAUDE_CODE_OAUTH_TOKEN</code> / <code>GEMINI_API_KEY</code> blank for now unless you want the factory itself to spawn autonomous agents (Direction B).</p>
+          <div class="checkpoint"><strong>You should see:</strong> <code>Select-String -Path .env -Pattern "REPOS_DIR"</code> prints <code>REPOS_DIR=C:code</code>.</div>
+        </div>
+
+        <div class="guide-card">
+          <div class="step-badge">Step 5</div>
+          <h2>Build and start the factory</h2>
+          <p>First build takes <strong>3–6 minutes</strong> (~1.1 GB image). After that it starts in ~2 seconds:</p>
+          <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>docker compose --profile http up -d --build
+Invoke-RestMethod http://127.0.0.1:8765/healthz</code></pre></div>
+          <div class="checkpoint"><strong>You should see:</strong> <code>ok</code> — and <code>curl.exe -s -o NUL -w "%{http_code}`n" http://127.0.0.1:8765/transfusion-factory/mcp</code> prints <code>401</code> (confirming your token lock is active).</div>
+        </div>
+      </div>
+
+      <!-- STEP 6: CONNECT AI TOOLS -->
+      <div class="guide-card" id="connect">
+        <div class="step-badge">Step 6</div>
+        <h2>Connect your AI tool</h2>
+        <p>Inside Docker, <code>C:code</code> is mounted as <code>/repos</code> — always pass <code>/repos/your-project</code> as <code>repo_path</code>. In JSON files on Windows, double every backslash: <code>C:\code</code>.</p>
+
+        <h3 id="claude" style="margin-top:22px">6A. Claude Code <span class="pill-ok">Live-verified</span></h3>
+        <p><strong>HTTP mode (easiest):</strong></p>
+        <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>claude mcp add --transport http transfusion-factory http://127.0.0.1:8765/transfusion-factory/mcp --header "Authorization: Bearer YOUR_TOKEN"</code></pre></div>
+        <p><strong>Stdio mode (auto-starts Docker):</strong></p>
+        <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>claude mcp add transfusion-factory -- docker run -i --rm -v C:code:/repos -v factory-data:/data transfusion-factory mcp --db /data/factory.db --pack /app/packs/default.toml --config /app/factory.toml</code></pre></div>
+        <div class="checkpoint"><strong>Checkpoint:</strong> Run <code>claude mcp list</code> → you should see <code>transfusion-factory ... - ✔ Connected</code>.</div>
+
+        <h3 id="codex" style="margin-top:26px">6B. OpenAI Codex CLI <span class="pill-ok">CLI &amp; config verified</span></h3>
+        <p>Config file on Windows: <code>%USERPROFILE%.codexconfig.toml</code></p>
+        <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>$env:MCP_AUTH_TOKEN = "YOUR_TOKEN"
+codex mcp add transfusion-factory --url http://127.0.0.1:8765/transfusion-factory/mcp --bearer-token-env-var MCP_AUTH_TOKEN</code></pre></div>
+        <p>Or paste into <code>%USERPROFILE%.codexconfig.toml</code>:</p>
+        <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>[mcp_servers.transfusion-factory]
+url = "http://127.0.0.1:8765/transfusion-factory/mcp"
+bearer_token_env_var = "MCP_AUTH_TOKEN"</code></pre></div>
+        <div class="checkpoint"><strong>Checkpoint:</strong> Run <code>codex mcp list</code> → status <code>enabled</code>, auth <code>Bearer token</code>.</div>
+
+        <h3 id="agy" style="margin-top:26px">6C. Agy (Google Antigravity CLI) <span class="pill-ok">CLI &amp; config verified</span></h3>
+        <p>Config file on Windows: <code>%USERPROFILE%.geminiconfigmcp_config.json</code> (uses <code>"serverUrl"</code> — note that the separate open-source Gemini CLI uses <code>settings.json</code> + <code>"httpUrl"</code>).</p>
+        <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>agy mcp add --type http -H "Authorization: Bearer YOUR_TOKEN" transfusion-factory http://127.0.0.1:8765/transfusion-factory/mcp</code></pre></div>
+        <div class="checkpoint"><strong>Checkpoint:</strong> Run <code>agy mcp list</code> → status <code>enabled</code>. Inside Agy, type <code>/mcp</code> to inspect all 12 tools.</div>
+
+        <h3 id="grok-cli" style="margin-top:26px">6D. Grok CLI (official xAI CLI) <span class="pill-doc">Official xAI docs</span></h3>
+        <p>Config file on Windows: <code>%USERPROFILE%.grokconfig.toml</code> (also auto-reads project <code>.mcp.json</code>):</p>
+        <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>$env:MCP_AUTH_TOKEN = "YOUR_TOKEN"
+grok mcp add --transport http transfusion-factory http://127.0.0.1:8765/transfusion-factory/mcp --header "Authorization: Bearer ${MCP_AUTH_TOKEN}"</code></pre></div>
+        <div class="checkpoint"><strong>Checkpoint:</strong> Run <code>grok mcp list</code> and <code>grok mcp doctor transfusion-factory</code>.</div>
+
+        <h3 id="grok-bot" style="margin-top:26px">6E. Grok Bot (Cloud App — Advanced) <span class="pill-doc">Cloud tunnel required</span></h3>
+        <div class="warn-box">
+          <strong>Localhost is not reachable from the cloud:</strong> Grok Bot runs on cloud servers, so it cannot reach <code>127.0.0.1:8765</code> on your PC. To connect it safely, keep Docker bound to <code>127.0.0.1</code>, expose it only through a <strong>Cloudflare Tunnel</strong> protected by <strong>Cloudflare Access</strong> + your <code>MCP_AUTH_TOKEN</code>, and mount only a dedicated sandbox repo folder (never your whole drive). Full checklist in <code>examples/mcp-clients/grok/grok-bot-remote-notes.md</code>.
+        </div>
+      </div>
+
+      <!-- STEP 7 & 8 -->
+      <div class="guide-card" id="roles">
+        <div class="step-badge">Steps 7 &amp; 8</div>
+        <h2>Test it &amp; swap factory roles (<code>factory.toml</code>)</h2>
+        <p>In your connected AI tool, type: <em>"Call <code>factory_pack_get</code> on transfusion-factory and tell me which gates are active."</em> You should get back the <code>default.toml</code> gate rules immediately.</p>
+        <p>Want the factory itself (Direction B) to use <strong>OpenAI Codex</strong> or <strong>Grok CLI</strong> as its coder or reviewer? Because <code>src/agents.blood</code> uses a generic runner (<code>&lt;cli&gt; &lt;...args&gt; "&lt;prompt&gt;"</code> + fenced JSON extraction), <strong>zero Blood code changes are needed</strong>:</p>
+        <ul>
+          <li><strong><code>claude</code> &amp; <code>agy</code></strong> are pre-installed in the Docker image.</li>
+          <li><strong><code>codex</code> (<code>codex exec</code>)</strong> and <strong><code>grok</code> (<code>grok --no-auto-update --output-format plain -p</code>)</strong> work directly via <code>factory.toml</code> once installed in the container (or on your host/WSL) with <code>OPENAI_API_KEY</code> / <code>XAI_API_KEY</code> in <code>.env</code>. See <code>examples/mcp-clients/factory-roles/factory-codex.toml</code>.</li>
+        </ul>
+      </div>
+
+      <!-- TROUBLESHOOTING -->
+      <div class="guide-card" id="troubleshooting">
+        <div class="step-badge">Troubleshooting</div>
+        <h2>Common Windows &amp; Docker hiccups</h2>
+        <div class="trouble-item">
+          <strong>1. "Cannot connect to the Docker daemon"</strong> — Open Docker Desktop and wait for the green <em>Engine running</em> badge.
+        </div>
+        <div class="trouble-item">
+          <strong>2. WSL 2 not installed / virtualization error</strong> — Run PowerShell as Administrator, execute <code>wsl --install</code> and <code>wsl --update</code>, then restart Windows.
+        </div>
+        <div class="trouble-item">
+          <strong>3. Port 8765 already in use</strong> — Change <code>MCP_HTTP_PORT=8766</code> in <code>.env</code> and restart with <code>docker compose --profile http up -d</code>.
+        </div>
+        <div class="trouble-item">
+          <strong>4. <code>401 Unauthorized</code></strong> — Verify your bearer token matches <code>MCP_AUTH_TOKEN</code> in <code>.env</code> (min 16 chars, no spaces) and run <code>docker compose --profile http up -d --force-recreate</code>.
+        </div>
+        <div class="trouble-item">
+          <strong>5. Git "dubious ownership"</strong> — Already fixed inside the Docker image (<code>safe.directory '*'</code>). On native/WSL, run <code>git config --global --add safe.directory '*'</code>.
+        </div>
+        <div class="trouble-item">
+          <strong>6. Permission denied on mounts</strong> — Keep repos in a simple folder like <code>C:code</code> (not OneDrive or <code>C:Windows</code>). On Linux, add your user to the <code>docker</code> group or use <code>sudo</code>.
+        </div>
+        <div class="trouble-item">
+          <strong>7. Client doesn't see the 12 tools</strong> — Restart your AI tool, approve any <code>.mcp.json</code> trust prompt, double-check <code>C:\code</code> in JSON files, and run <code>claude mcp list</code> / <code>codex mcp list</code> / <code>agy mcp list</code> / <code>grok mcp doctor</code>.
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>Built by Aleksandar Perisic (<code>apsolut</code>) · Powered by Anomaly's Blood <code>0.0.26</code></div>
+      <div><a href="./" style="color:inherit">← Back to Live WASM Demo</a> · Zero external trackers or fonts</div>
+    </div>
+  </footer>
+
+  <script>
+    document.querySelectorAll('.copy-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const code = btn.parentElement.querySelector('code')?.textContent || '';
+        try {
+          await navigator.clipboard.writeText(code);
+          btn.textContent = 'Copied!';
+          setTimeout(() => (btn.textContent = 'Copy'), 1400);
+        } catch {
+          btn.textContent = 'Select & Ctrl+C';
+        }
+      });
+    });
+  </script>
+</body>
+</html>

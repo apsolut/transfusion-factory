@@ -1,0 +1,12 @@
+# Paste into %USERPROFILE%\.codex\config.toml (Windows) or ~/.codex/config.toml (macOS/Linux)
+# Requires the HTTP container running: docker compose --profile http up -d
+# Set the token in PowerShell before launching Codex:
+#   $env:MCP_AUTH_TOKEN = "REPLACE_WITH_YOUR_MCP_AUTH_TOKEN"
+# (Or permanently: setx MCP_AUTH_TOKEN "REPLACE_WITH_YOUR_MCP_AUTH_TOKEN")
+
+[mcp_servers.transfusion-factory]
+url = "http://127.0.0.1:8765/transfusion-factory/mcp"
+bearer_token_env_var = "MCP_AUTH_TOKEN"
+
+# Alternative (static header in file; less secure than env var):
+# http_headers = { Authorization = "Bearer REPLACE_WITH_YOUR_MCP_AUTH_TOKEN" }
