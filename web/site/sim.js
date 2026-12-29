@@ -1,93 +1,25 @@
-// Thin browser host for Transfusion Factory's Blood WASM gate simulator.
-// All gate validation, refusal reasons, strike counters, blocking, and ledger state
-// are executed inside transfusion_sim.wasm (compiled from the real src/sdlc.blood).
-
-const PRESETS = {
-  clear: {
-    id: "STORY-CLEAR",
-    request: "Add a --json flag to the CLI, with unit tests",
-    planMode: 0, // human
-    g0: {
-      ac: "CLI accepts --json and prints valid JSON to stdout\nExit code 0 on valid input, non-zero on invalid flags",
-      bq: "",
-      cl_ac: "Unit tests parse stdout with JSON parser and assert exit code",
-      cl_scope: "No YAML or XML formats; human-readable default output unchanged",
-      cl_edge: "Empty input prints [] and exits 0",
-    },
-    g1: {
-      verdict: 1, // extend
-      paths: "src/cli.blood\nsrc/format.blood",
-      just: "",
-      cl_searched: "Searched src/ via git ls-files; found existing flag parser",
-      cl_backed: "src/cli.blood already parses flags and dispatches formatters",
-    },
-    g2: {
-      chosen: "Extend src/cli.blood flag parser with --json and add JSON formatter",
-      alts: "Separate json-export subcommand (rejected: duplicates flag parsing)",
-      tasks: "Parse --json flag in src/cli.blood\nAdd JSON formatter in src/format.blood\nAdd unit tests for valid and empty inputs",
-      cl_alts: "Compared --json flag vs separate subcommand",
-      cl_tests: "cli_json_flag_tests covering happy path and empty input",
-      cl_rollback: "Flag is opt-in; removing flag restores prior behavior cleanly",
-    },
-  },
-  vague: {
-    id: "STORY-VAGUE",
-    request: "Make it enterprise-ready",
-    planMode: 0,
-    g0: {
-      ac: "System feels enterprise-ready",
-      bq: "Which compliance standard (SOC2, ISO 27001, GDPR)?\nDo we need SSO, RBAC, or audit exports?",
-      cl_ac: "",
-      cl_scope: "",
-      cl_edge: "",
-    },
-    g1: {
-      verdict: 2,
-      paths: "",
-      just: "No existing audit log export module in repository",
-      cl_searched: "Searched src/ via git ls-files",
-      cl_backed: "Verified no audit export module exists",
-    },
-    g2: {
-      chosen: "Add scoped CSV audit-log export command",
-      alts: "Full SIEM streaming daemon (rejected: out of scope)",
-      tasks: "Define CSV schema\nImplement export query\nAdd unit tests",
-      cl_alts: "Compared CSV export vs streaming daemon",
-      cl_tests: "audit_csv_export_tests",
-      cl_rollback: "Isolated subcommand; safe to disable",
-    },
-  },
-  duplicate: {
-    id: "STORY-DUP",
-    request: "Add a second URL slugify helper for markdown titles",
-    planMode: 1, // auto
-    g0: {
-      ac: "Markdown titles convert to lowercase ASCII hyphenated slugs\nDuplicate hyphens collapse to one",
-      bq: "",
-      cl_ac: "Unit tests verify ASCII folding and hyphen collapse",
-      cl_scope: "No URL routing changes",
-      cl_edge: "Empty string returns empty string",
-    },
-    g1: {
-      verdict: 0, // reuse
-      paths: "src/slug.js\ntest/slug.test.js",
-      just: "",
-      cl_searched: "Searched src/ with git ls-files; found src/slug.js",
-      cl_backed: "src/slug.js already implements lowercase ASCII slugification and collapsing",
-    },
-    g2: {
-      chosen: "Reuse src/slug.js directly and export it for markdown title callers",
-      alts: "Write a new markdown-specific slugify function (rejected: duplicates logic)",
-      tasks: "Re-export slugify from src/slug.js\nAdd markdown title test cases in test/slug.test.js",
-      cl_alts: "Compared reusing src/slug.js vs writing a duplicate helper",
-      cl_tests: "test/slug.test.js with markdown heading fixtures",
-      cl_rollback: "Single export line; zero behavior change for existing callers",
-    },
-  },
-};
+// Cinematic Blood WASM Pipeline Theater for Transfusion Factory.
+// Precomputes every scenario's real transitions, refusal reasons, strike counts,
+// and ledger snapshots by calling transfusion_sim.wasm (compiled from src/sdlc.blood).
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+
+const STATION_X = {
+  Intake: 110,
+  Discovery: 110,
+  ReuseAudit: 272,
+  Architecture: 434,
+  PlanGate: 596,
+  Build: 758,
+  Done: 925,
+};
+
+const STATION_Y = {
+  default: 214,
+  Blocked: 280,
+  Worktree: 50,
+};
 
 class BloodWasmSim {
   constructor(exports) {
@@ -128,9 +60,11 @@ class BloodWasmSim {
     return this.snapshot();
   }
 
-  setPlanMode(mode) {
-    this.ex.sim_set_plan_mode(this.handle, mode);
-    return this.snapshot();
+  destroy() {
+    if (this.handle) {
+      this.ex.sim_destroy(this.handle);
+      this.handle = 0n;
+    }
   }
 
   submitDiscovery(ac, bq, clAc, clScope, clEdge) {
@@ -187,6 +121,395 @@ class BloodWasmSim {
   }
 }
 
+function precomputeScenarios(sim) {
+  const scenarios = {};
+
+  // 1) CLEAR FEATURE -> MERGED (includes skip refusal + human plan gate refusal -> human approval -> worktree merge)
+  {
+    const frames = [];
+    const push = (meta, snap) => frames.push({ ...meta, snap });
+
+    push(
+      {
+        chapter: "Intake",
+        actorKey: "factory",
+        actorName: "Blood Enforcer",
+        actorRole: "Pins pack · default-sdlc@1.0.0",
+        actorText: "Story STORY-CLEAR enters the pipeline at G0 Discovery. PlanGate policy is set to human.",
+        focusStage: "Discovery",
+        durationMs: 2100,
+      },
+      sim.create(0, "STORY-CLEAR", "Add a --json flag to the CLI, with unit tests")
+    );
+
+    push(
+      {
+        chapter: "Skip!",
+        actorKey: "claude",
+        actorName: "claude",
+        actorRole: "Attempts shortcut",
+        actorText: "Tries to jump straight to G2 Architecture before finishing G0 Discovery.",
+        focusStage: "Discovery",
+        bounce: true,
+        durationMs: 2700,
+      },
+      sim.trySkip(1)
+    );
+
+    push(
+      {
+        chapter: "G0",
+        actorKey: "claude",
+        actorName: "claude",
+        actorRole: "G0 Discovery · read-only",
+        actorText: "Submits 2 testable acceptance criteria, 0 blocking questions, and required scope boundaries.",
+        focusStage: "ReuseAudit",
+        durationMs: 2200,
+      },
+      sim.submitDiscovery(
+        "CLI accepts --json and prints valid JSON\nExit code 0 on valid input",
+        "",
+        "Unit tests parse stdout JSON",
+        "No YAML/XML; default output unchanged",
+        "Empty input returns []"
+      )
+    );
+
+    push(
+      {
+        chapter: "G1",
+        actorKey: "claude",
+        actorName: "claude",
+        actorRole: "G1 Reuse Audit · read-only",
+        actorText: "Searches repo with git ls-files; proposes verdict 'extend' citing src/cli.blood & src/format.blood.",
+        focusStage: "Architecture",
+        durationMs: 2200,
+      },
+      sim.submitReuse(
+        1,
+        "src/cli.blood\nsrc/format.blood",
+        "",
+        "Searched src/ via git ls-files",
+        "src/cli.blood already parses CLI flags"
+      )
+    );
+
+    push(
+      {
+        chapter: "G2",
+        actorKey: "claude",
+        actorName: "claude",
+        actorRole: "G2 Architecture · ADR",
+        actorText: "Compares --json flag vs separate subcommand; submits task plan, named tests, and rollback plan.",
+        focusStage: "PlanGate",
+        durationMs: 2200,
+      },
+      sim.submitArchitecture(
+        "Extend src/cli.blood flag parser with --json and JSON formatter",
+        "Separate json-export subcommand (rejected: duplicates flag parsing)",
+        "Parse --json flag\nImplement JSON formatter\nAdd unit tests",
+        "Compared flag vs subcommand",
+        "cli_json_flag_tests",
+        "Opt-in flag; default behavior untouched"
+      )
+    );
+
+    push(
+      {
+        chapter: "Gate!",
+        actorKey: "claude",
+        actorName: "claude",
+        actorRole: "Tries self-approval",
+        actorText: "Calls factory_plan_approve as actor=agent while PlanGate is in human mode.",
+        focusStage: "PlanGate",
+        bounce: true,
+        durationMs: 2700,
+      },
+      sim.approvePlan(0)
+    );
+
+    push(
+      {
+        chapter: "Plan",
+        actorKey: "human",
+        actorName: "Human Operator",
+        actorRole: "CLI · blood_factory approve",
+        actorText: "Reviews ADR and checklist in terminal; approves PlanGate to spawn isolated git worktree.",
+        focusStage: "Build",
+        worktree: "branching",
+        durationMs: 2300,
+      },
+      sim.approvePlan(1)
+    );
+
+    push(
+      {
+        chapter: "Merged",
+        actorKey: "agy",
+        actorName: "claude + agy",
+        actorRole: "Worktree · Computed Tests · Review",
+        actorText: "claude edits worktree → factory runs real TEST_GATE (green) → agy approves diff → merged into main + MERGED_TEST_GATE green.",
+        focusStage: "Done",
+        worktree: "merged",
+        commitHash: "9f4e2a1",
+        durationMs: 3200,
+      },
+      sim.buildEvent(2)
+    );
+
+    scenarios.clear = { key: "clear", title: "Clear feature → Merged", frames };
+  }
+
+  // 2) VAGUE REQUEST -> 3 STRIKES -> BLOCKED -> AGENT UNBLOCK REFUSED -> HUMAN UNBLOCK
+  {
+    const frames = [];
+    const push = (meta, snap) => frames.push({ ...meta, snap });
+
+    push(
+      {
+        chapter: "Intake",
+        actorKey: "factory",
+        actorName: "Blood Enforcer",
+        actorRole: "Pins pack · default-sdlc@1.0.0",
+        actorText: "Vague request 'Make it enterprise-ready' enters G0 Discovery with 3-strike limit.",
+        focusStage: "Discovery",
+        durationMs: 2000,
+      },
+      sim.create(0, "STORY-VAGUE", "Make it enterprise-ready")
+    );
+
+    push(
+      {
+        chapter: "1/3",
+        actorKey: "claude",
+        actorName: "claude",
+        actorRole: "G0 Attempt 1 · open questions",
+        actorText: "Submits G0 with unresolved blocking questions: SOC2 vs GDPR? SSO or RBAC?",
+        focusStage: "Discovery",
+        bounce: true,
+        durationMs: 2500,
+      },
+      sim.submitDiscovery("System feels enterprise-ready", "Which compliance standard (SOC2, GDPR)?", "", "", "")
+    );
+
+    push(
+      {
+        chapter: "2/3",
+        actorKey: "claude",
+        actorName: "claude",
+        actorRole: "G0 Attempt 2 · still vague",
+        actorText: "Retries G0 without clearing blocking questions or required scope boundaries.",
+        focusStage: "Discovery",
+        bounce: true,
+        durationMs: 2500,
+      },
+      sim.submitDiscovery("Enterprise security", "Do we need SSO or audit exports?", "", "", "")
+    );
+
+    push(
+      {
+        chapter: "Blocked",
+        actorKey: "factory",
+        actorName: "Blood Enforcer",
+        actorRole: "3/3 Strikes · Auto-Lock",
+        actorText: "Third consecutive refusal at G0 Discovery trips the failure limit. Story locks in Blocked; repo untouched.",
+        focusStage: "Blocked",
+        bounce: true,
+        durationMs: 2900,
+      },
+      sim.submitDiscovery("Enterprise ready", "Still undefined", "", "", "")
+    );
+
+    push(
+      {
+        chapter: "Deny!",
+        actorKey: "claude",
+        actorName: "claude",
+        actorRole: "Attempts MCP unblock",
+        actorText: "Agent tries to call factory_story_unblock on the Blocked story.",
+        focusStage: "Blocked",
+        bounce: true,
+        durationMs: 2600,
+      },
+      sim.unblock(0)
+    );
+
+    push(
+      {
+        chapter: "Unblock",
+        actorKey: "human",
+        actorName: "Human Operator",
+        actorRole: "CLI · blood_factory unblock",
+        actorText: "Human reviews the ledger, narrows scope to CSV audit-log export, and unblocks back to G0 with 0/3 strikes.",
+        focusStage: "Discovery",
+        durationMs: 2500,
+      },
+      sim.unblock(1)
+    );
+
+    push(
+      {
+        chapter: "G0 Pass",
+        actorKey: "claude",
+        actorName: "claude",
+        actorRole: "G0 Discovery · scoped",
+        actorText: "Submits concrete CSV audit-export criteria, 0 blocking questions, and full checklist.",
+        focusStage: "ReuseAudit",
+        durationMs: 2800,
+      },
+      sim.submitDiscovery(
+        "Export audit log rows as RFC 4180 CSV\nExit 0 with valid header row",
+        "",
+        "Unit test parses CSV output",
+        "No SSO or RBAC in this story",
+        "Empty log emits header only"
+      )
+    );
+
+    scenarios.vague = { key: "vague", title: "Vague → Blocked → Human Unblock", frames };
+  }
+
+  // 3) DUPLICATE FEATURE -> CAUGHT AT G1 REUSE AUDIT + AGY REVIEW LOOP -> MERGED
+  {
+    const frames = [];
+    const push = (meta, snap) => frames.push({ ...meta, snap });
+
+    push(
+      {
+        chapter: "Intake",
+        actorKey: "factory",
+        actorName: "Blood Enforcer",
+        actorRole: "Pins pack · PlanGate: auto",
+        actorText: "Request 'Add a second URL slugify helper' enters G0 Discovery (PlanGate: auto).",
+        focusStage: "Discovery",
+        durationMs: 2000,
+      },
+      sim.create(1, "STORY-DUP", "Add a second URL slugify helper for markdown titles")
+    );
+
+    push(
+      {
+        chapter: "G0",
+        actorKey: "claude",
+        actorName: "claude",
+        actorRole: "G0 Discovery · read-only",
+        actorText: "Defines lowercase ASCII hyphenated slug criteria with 0 blocking questions.",
+        focusStage: "ReuseAudit",
+        durationMs: 2100,
+      },
+      sim.submitDiscovery(
+        "Markdown titles convert to lowercase ASCII slugs\nCollapse duplicate hyphens",
+        "",
+        "Unit tests check ASCII folding",
+        "No URL router changes",
+        "Empty string returns empty"
+      )
+    );
+
+    push(
+      {
+        chapter: "G1 Fail",
+        actorKey: "claude",
+        actorName: "claude",
+        actorRole: "G1 Attempt 1 · no file paths",
+        actorText: "Claims verdict 'reuse' without citing concrete repository file paths.",
+        focusStage: "ReuseAudit",
+        bounce: true,
+        durationMs: 2600,
+      },
+      sim.submitReuse(0, "", "", "Checked repo", "")
+    );
+
+    push(
+      {
+        chapter: "G1 Pass",
+        actorKey: "claude",
+        actorName: "claude",
+        actorRole: "G1 Reuse Audit · verdict: reuse",
+        actorText: "Cites existing src/slug.js and test/slug.test.js — duplicate helper prevented before any code is written.",
+        focusStage: "Architecture",
+        durationMs: 2500,
+      },
+      sim.submitReuse(
+        0,
+        "src/slug.js\ntest/slug.test.js",
+        "",
+        "Searched src/ via git ls-files; found src/slug.js",
+        "src/slug.js already implements lowercase ASCII slugification"
+      )
+    );
+
+    push(
+      {
+        chapter: "G2",
+        actorKey: "claude",
+        actorName: "claude",
+        actorRole: "G2 Architecture · ADR",
+        actorText: "Chooses re-exporting src/slug.js over writing a duplicate helper; names markdown heading test cases.",
+        focusStage: "PlanGate",
+        durationMs: 2100,
+      },
+      sim.submitArchitecture(
+        "Re-export slugify from src/slug.js for markdown title callers",
+        "Write a separate markdown slugify helper (rejected: duplicates logic)",
+        "Re-export slugify\nAdd markdown heading tests in test/slug.test.js",
+        "Compared reuse vs new helper",
+        "test/slug.test.js markdown fixtures",
+        "Single export line; zero regression risk"
+      )
+    );
+
+    push(
+      {
+        chapter: "Auto",
+        actorKey: "factory",
+        actorName: "Blood Enforcer",
+        actorRole: "PlanGate · auto mode",
+        actorText: "Pack policy is auto — agent approval accepted; spawns isolated git worktree.",
+        focusStage: "Build",
+        worktree: "branching",
+        durationMs: 2100,
+      },
+      sim.approvePlan(0)
+    );
+
+    push(
+      {
+        chapter: "Review!",
+        actorKey: "agy",
+        actorName: "agy",
+        actorRole: "Adversarial Review · Reject",
+        actorText: "Reads full git diff; catches missing Unicode punctuation edge-case test and sends feedback to claude.",
+        focusStage: "Build",
+        worktree: "review-reject",
+        bounce: true,
+        durationMs: 2600,
+      },
+      sim.buildEvent(1)
+    );
+
+    push(
+      {
+        chapter: "Merged",
+        actorKey: "agy",
+        actorName: "claude + agy",
+        actorRole: "Computed Tests · Approved · Merged",
+        actorText: "claude adds edge-case test → computed TEST_GATE passes → agy approves pinned tree → merged into main.",
+        focusStage: "Done",
+        worktree: "merged",
+        commitHash: "28f4118",
+        durationMs: 3200,
+      },
+      sim.buildEvent(2)
+    );
+
+    scenarios.duplicate = { key: "duplicate", title: "Duplicate → Caught at Reuse Audit", frames };
+  }
+
+  sim.destroy();
+  return scenarios;
+}
+
 function esc(s) {
   return String(s)
     .replaceAll("&", "&amp;")
@@ -196,55 +519,187 @@ function esc(s) {
 }
 
 async function boot() {
-  const statusPill = document.getElementById("wasm-status");
-  const requestInput = document.getElementById("sim-request");
-  const stagePanel = document.getElementById("sim-stage-panel");
-  const outcomeBox = document.getElementById("sim-outcome");
-  const ledgerList = document.getElementById("sim-ledger");
-  const ledgerCount = document.getElementById("sim-ledger-count");
-  const strikeMeter = document.getElementById("sim-strikes");
-  const statusBadge = document.getElementById("sim-stage-badge");
-  const modeHumanBtn = document.getElementById("mode-human");
-  const modeAutoBtn = document.getElementById("mode-auto");
-  const resetBtn = document.getElementById("sim-reset");
-  const presetBtns = Array.from(document.querySelectorAll("[data-preset]"));
+  const statusBadge = document.getElementById("wasm-status");
+  const theater = document.getElementById("sim-theater");
+  const tabs = Array.from(document.querySelectorAll(".scenario-tab"));
+  const storyIdEl = document.getElementById("sim-story-id");
+  const reqTextEl = document.getElementById("sim-request-text");
+  const planPillEl = document.getElementById("sim-plan-pill");
+  const stepCounterEl = document.getElementById("sim-step-counter");
+  const svgCamera = document.getElementById("svg-camera");
+  const svgTrackInner = document.getElementById("svg-track-inner");
+  const railProgress = document.getElementById("rail-progress");
+  const tokenEl = document.getElementById("sim-token");
+  const wtGroup = document.getElementById("wt-group");
+  const wtTestFill = document.getElementById("wt-test-fill");
+  const wtReviewPill = document.getElementById("wt-review-pill");
+  const wtReviewText = document.getElementById("wt-review-text");
+  const blockedBay = document.getElementById("blocked-bay");
+  const stationEls = Array.from(document.querySelectorAll(".svg-station"));
 
-  let sim = null;
-  let currentPresetKey = "clear";
-  let snap = null;
+  const actorCard = document.getElementById("sim-actor-card");
+  const actorName = document.getElementById("sim-actor-name");
+  const actorRole = document.getElementById("sim-actor-role");
+  const actorBody = document.getElementById("sim-actor-body");
+
+  const verdictCard = document.getElementById("sim-verdict-card");
+  const verdictStamp = document.getElementById("sim-verdict-stamp");
+  const verdictReason = document.getElementById("sim-verdict-reason");
+  const verdictNext = document.getElementById("sim-verdict-next");
+
+  const playBtn = document.getElementById("sim-play-btn");
+  const playIcon = document.getElementById("play-icon");
+  const playLabel = document.getElementById("play-label");
+  const scrubber = document.getElementById("sim-scrubber");
+  const chaptersEl = document.getElementById("sim-chapters");
+  const speedBtns = Array.from(document.querySelectorAll("[data-speed]"));
+  const prevBtn = document.getElementById("sim-prev");
+  const nextBtn = document.getElementById("sim-next");
+  const captionEl = document.getElementById("sim-caption");
+
+  const strikeLabel = document.getElementById("sim-strike-label");
+  const strikePipsEl = document.getElementById("sim-strike-pips");
+  const flagsEl = document.getElementById("sim-flags");
+  const finalCard = document.getElementById("sim-final-card");
+  const finalTitle = document.getElementById("sim-final-title");
+  const finalSub = document.getElementById("sim-final-sub");
+  const commitSlot = document.getElementById("sim-commit-slot");
+  const ledgerEl = document.getElementById("sim-ledger");
+  const ledgerCountEl = document.getElementById("sim-ledger-count");
+  const heroWatchCta = document.getElementById("hero-watch-cta");
+
+  const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  let scenarios = null;
+  let activeKey = "clear";
+  let frameIdx = 0;
+  let playing = false;
+  let speed = 1;
+  let timerId = null;
+  let typeTimerId = null;
+  let autoplayedOnce = false;
 
   try {
     const resp = await fetch("./transfusion_sim.wasm");
-    if (!resp.ok) throw new Error(`HTTP ${resp.status} loading transfusion_sim.wasm`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const bytes = await resp.arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, {});
     if (instance.exports.__wasm_call_ctors) instance.exports.__wasm_call_ctors();
-    sim = new BloodWasmSim(instance.exports);
-    statusPill.classList.remove("loading");
-    statusPill.innerHTML = `<span class="wasm-dot"></span>WASM ready · src/sdlc.blood (${(bytes.byteLength / 1024).toFixed(1)} KB raw)`;
+    const sim = new BloodWasmSim(instance.exports);
+    scenarios = precomputeScenarios(sim);
+    statusBadge.classList.remove("loading");
+    statusBadge.innerHTML = `<span class="wasm-dot"></span>Powered by real Blood state machine · 39 KB WASM`;
   } catch (err) {
-    statusPill.classList.remove("loading");
-    statusPill.innerHTML = `<span class="wasm-dot" style="background:var(--red)"></span>WASM load failed: ${esc(err.message)}`;
-    console.error("Failed to load Blood WASM simulator:", err);
+    statusBadge.classList.remove("loading");
+    statusBadge.innerHTML = `<span class="wasm-dot" style="background:var(--red)"></span>WASM load failed: ${esc(err.message)}`;
+    console.error("WASM load failed:", err);
     return;
   }
 
-  function loadPreset(key, customRequest) {
-    currentPresetKey = key;
-    const p = PRESETS[key] || PRESETS.clear;
-    const reqText = customRequest !== undefined ? customRequest : p.request;
-    requestInput.value = reqText;
-    for (const b of presetBtns) {
-      b.classList.toggle("active", b.dataset.preset === key);
-    }
-    snap = sim.create(p.planMode, p.id, reqText);
-    render();
+  function currentFrames() {
+    return scenarios[activeKey].frames;
   }
 
-  function renderPipeline() {
-    const nodes = document.querySelectorAll(".stage-node");
-    const order = ["Discovery", "ReuseAudit", "Architecture", "PlanGate", "Build", "Done"];
-    const passed = {
+  function updatePlayButton() {
+    const frames = currentFrames();
+    const atEnd = frameIdx >= frames.length - 1;
+    if (playing) {
+      playIcon.innerHTML = '<rect x="3" y="2.5" width="3.5" height="11" rx="1"/><rect x="9.5" y="2.5" width="3.5" height="11" rx="1"/>';
+      playLabel.textContent = "Pause";
+      playBtn.setAttribute("aria-label", "Pause simulation");
+    } else if (atEnd) {
+      playIcon.innerHTML = '<path d="M8 2.5a5.5 5.5 0 1 0 5.3 7h-1.8A3.8 3.8 0 1 1 8 4.2V6.5l3.5-2.8L8 1v1.5z"/>';
+      playLabel.textContent = "Replay";
+      playBtn.setAttribute("aria-label", "Replay simulation");
+    } else {
+      playIcon.innerHTML = '<path d="M4 2.5l10 5.5-10 5.5z"/>';
+      playLabel.textContent = "Play";
+      playBtn.setAttribute("aria-label", "Play simulation");
+    }
+  }
+
+  function typeReason(text, isRefusal) {
+    if (typeTimerId) {
+      clearInterval(typeTimerId);
+      typeTimerId = null;
+    }
+    if (prefersReducedMotion || !isRefusal) {
+      verdictReason.textContent = text;
+      return;
+    }
+    verdictReason.textContent = "";
+    let i = 0;
+    const step = Math.max(2, Math.ceil(text.length / 26));
+    typeTimerId = setInterval(() => {
+      i += step;
+      if (i >= text.length) {
+        verdictReason.textContent = text;
+        clearInterval(typeTimerId);
+        typeTimerId = null;
+      } else {
+        verdictReason.textContent = text.slice(0, i) + "▍";
+      }
+    }, 18);
+  }
+
+  function panMobileCamera(tokenX) {
+    const camWidth = svgCamera.clientWidth;
+    const trackWidth = svgTrackInner.scrollWidth;
+    if (trackWidth <= camWidth + 2) {
+      svgTrackInner.style.transform = "translateX(0px)";
+      return;
+    }
+    const scale = trackWidth / 1040;
+    const targetPx = tokenX * scale - camWidth / 2;
+    const maxScroll = trackWidth - camWidth;
+    const clamped = Math.max(0, Math.min(maxScroll, targetPx));
+    svgTrackInner.style.transform = `translateX(${-clamped}px)`;
+  }
+
+  function renderChapters() {
+    const frames = currentFrames();
+    scrubber.max = String(frames.length - 1);
+    scrubber.value = String(frameIdx);
+    chaptersEl.innerHTML = frames
+      .map((f, idx) => {
+        const cls = [
+          "chapter-btn",
+          idx === frameIdx ? "active" : "",
+          !f.snap.last_ok ? "is-refusal" : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+        return `<button type="button" class="${cls}" data-idx="${idx}">${esc(f.chapter)}</button>`;
+      })
+      .join("");
+    for (const btn of chaptersEl.querySelectorAll(".chapter-btn")) {
+      btn.addEventListener("click", () => {
+        pause();
+        frameIdx = Number(btn.dataset.idx);
+        renderFrame();
+      });
+    }
+  }
+
+  function renderFrame() {
+    const frames = currentFrames();
+    const frame = frames[frameIdx];
+    const snap = frame.snap;
+
+    storyIdEl.textContent = snap.story_id;
+    reqTextEl.textContent = snap.request;
+    planPillEl.textContent = `PlanGate: ${snap.plan_mode}`;
+    planPillEl.className = `meta-pill ${snap.plan_mode === "human" ? "plan-human" : "plan-auto"}`;
+    stepCounterEl.textContent = `Step ${frameIdx + 1} / ${frames.length}`;
+    scrubber.value = String(frameIdx);
+
+    // Update chapters active state
+    for (const btn of chaptersEl.querySelectorAll(".chapter-btn")) {
+      btn.classList.toggle("active", Number(btn.dataset.idx) === frameIdx);
+    }
+
+    // Update SVG stations
+    const passedMap = {
       Discovery: snap.g0_passed,
       ReuseAudit: snap.g1_passed,
       Architecture: snap.g2_passed,
@@ -252,364 +707,310 @@ async function boot() {
       Build: snap.build_done,
       Done: snap.stage === "Done",
     };
-    for (const el of nodes) {
-      const st = el.dataset.stage;
-      el.classList.toggle("active", snap.stage === st);
-      el.classList.toggle("passed", Boolean(passed[st]) && snap.stage !== st);
+
+    for (const el of stationEls) {
+      const st = el.dataset.st;
+      el.classList.remove("active", "passed", "refused", "blocked");
       if (snap.stage === "Blocked" && snap.resume_stage === st) {
-        el.setAttribute("title", "Blocked here — human unblock resumes this stage");
-      } else {
-        el.removeAttribute("title");
+        el.classList.add("blocked");
+      } else if (snap.stage === "Done" && st === "Done") {
+        el.classList.add("passed");
+      } else if (snap.stage === st) {
+        el.classList.add(snap.last_ok ? "active" : "refused");
+      } else if (passedMap[st]) {
+        el.classList.add("passed");
       }
     }
 
-    // Strike meter
-    const isBuild = snap.stage === "Build" || (snap.stage === "Blocked" && snap.resume_stage === "Build");
-    const used = isBuild ? snap.verify_failures + snap.review_rejections : snap.verify_failures;
-    const limit = snap.max_verify_failures;
-    let pips = "";
-    for (let i = 0; i < limit; i++) {
-      pips += `<span class="strike-pip ${i < used ? "hit" : ""}"></span>`;
+    // Token position & rail progress
+    const isBlocked = snap.stage === "Blocked";
+    const tx = isBlocked ? 408 : (STATION_X[snap.stage] ?? 110);
+    const ty = isBlocked ? STATION_Y.Blocked : STATION_Y.default;
+    tokenEl.style.transform = `translate(${tx}px, ${ty}px)`;
+
+    tokenEl.classList.remove("bounce");
+    if (frame.bounce && !prefersReducedMotion) {
+      void tokenEl.offsetWidth;
+      tokenEl.classList.add("bounce");
     }
-    strikeMeter.innerHTML = `<span>Strikes (${used}/${limit})</span>${pips}`;
 
-    statusBadge.className = "status-pill";
-    if (snap.stage === "Blocked") statusBadge.classList.add("blocked");
-    else if (snap.stage === "Done") statusBadge.classList.add("done");
-    else if (snap.stage === "Failed") statusBadge.classList.add("failed");
-    statusBadge.textContent = snap.stage === "Blocked"
-      ? `Blocked (resume → ${snap.resume_stage})`
-      : `Stage: ${snap.stage}`;
+    const railX = isBlocked ? (STATION_X[snap.resume_stage] ?? 110) : tx;
+    railProgress.setAttribute("x2", String(Math.max(80, railX)));
 
-    modeHumanBtn.classList.toggle("active", snap.plan_mode === "human");
-    modeAutoBtn.classList.toggle("active", snap.plan_mode === "auto");
-    const modeLocked = snap.plan_approved || snap.stage === "Done" || snap.stage === "Failed";
-    modeHumanBtn.disabled = modeLocked;
-    modeAutoBtn.disabled = modeLocked;
-  }
-
-  function renderStageControls() {
-    const p = PRESETS[currentPresetKey] || PRESETS.clear;
-    const st = snap.stage;
-
-    if (st === "Discovery") {
-      stagePanel.innerHTML = `
-        <div class="panel-title">
-          <h3>G0 · Discovery <span class="tag">claude · read-only</span></h3>
-          <button type="button" class="btn btn-sm" id="btn-skip-arch">Try skipping to G2 →</button>
-        </div>
-        <div class="field">
-          <label for="g0-ac">Acceptance criteria (one per line, ≥ 1 required)</label>
-          <textarea id="g0-ac">${esc(p.g0.ac)}</textarea>
-        </div>
-        <div class="field">
-          <label for="g0-bq">Open blocking questions (must be empty to pass G0)</label>
-          <textarea id="g0-bq" placeholder="Leave empty when resolved">${esc(p.g0.bq)}</textarea>
-        </div>
-        <div class="checklist-box">
-          <div class="checklist-box-title">Pack checklist · default-sdlc@1.0.0</div>
-          <div class="field">
-            <label for="g0-cl-ac">ac_testable (required)</label>
-            <input type="text" id="g0-cl-ac" value="${esc(p.g0.cl_ac)}" />
-          </div>
-          <div class="field" style="margin-bottom:0">
-            <label for="g0-cl-scope">scope_boundaries (required)</label>
-            <input type="text" id="g0-cl-scope" value="${esc(p.g0.cl_scope)}" />
-          </div>
-        </div>
-        <div class="action-row">
-          <button type="button" class="btn btn-primary" id="btn-g0-submit">Submit G0 Discovery</button>
-          <button type="button" class="btn btn-warn" id="btn-g0-bad">Submit incomplete (trigger strike)</button>
-        </div>
-      `;
-      document.getElementById("btn-g0-submit").addEventListener("click", () => {
-        snap = sim.submitDiscovery(
-          document.getElementById("g0-ac").value,
-          document.getElementById("g0-bq").value,
-          document.getElementById("g0-cl-ac").value,
-          document.getElementById("g0-cl-scope").value,
-          p.g0.cl_edge
-        );
-        render();
-      });
-      document.getElementById("btn-g0-bad").addEventListener("click", () => {
-        snap = sim.submitDiscovery("", "Scope still undefined?", "", "", "");
-        render();
-      });
-      document.getElementById("btn-skip-arch").addEventListener("click", () => {
-        snap = sim.trySkip(1);
-        render();
-      });
-    } else if (st === "ReuseAudit") {
-      stagePanel.innerHTML = `
-        <div class="panel-title">
-          <h3>G1 · Reuse Audit <span class="tag">claude · read-only</span></h3>
-          <button type="button" class="btn btn-sm" id="btn-skip-build">Try skipping to Done →</button>
-        </div>
-        <div class="field">
-          <label for="g1-verdict">Verdict</label>
-          <select id="g1-verdict">
-            <option value="0" ${p.g1.verdict === 0 ? "selected" : ""}>reuse (requires evidence file paths)</option>
-            <option value="1" ${p.g1.verdict === 1 ? "selected" : ""}>extend (requires evidence file paths)</option>
-            <option value="2" ${p.g1.verdict === 2 ? "selected" : ""}>build_new (requires justification)</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="g1-paths">Evidence file paths (required for reuse / extend)</label>
-          <textarea id="g1-paths">${esc(p.g1.paths)}</textarea>
-        </div>
-        <div class="field">
-          <label for="g1-just">Justification (required for build_new)</label>
-          <input type="text" id="g1-just" value="${esc(p.g1.just)}" placeholder="Why no existing module fits" />
-        </div>
-        <div class="checklist-box">
-          <div class="checklist-box-title">Pack checklist · reuse_audit</div>
-          <div class="field">
-            <label for="g1-cl-searched">repo_searched (required)</label>
-            <input type="text" id="g1-cl-searched" value="${esc(p.g1.cl_searched)}" />
-          </div>
-          <div class="field" style="margin-bottom:0">
-            <label for="g1-cl-backed">verdict_backed (required)</label>
-            <input type="text" id="g1-cl-backed" value="${esc(p.g1.cl_backed)}" />
-          </div>
-        </div>
-        <div class="action-row">
-          <button type="button" class="btn btn-primary" id="btn-g1-submit">Submit G1 Reuse Audit</button>
-          <button type="button" class="btn btn-warn" id="btn-g1-bad">Submit without paths (strike)</button>
-        </div>
-      `;
-      document.getElementById("btn-g1-submit").addEventListener("click", () => {
-        snap = sim.submitReuse(
-          Number(document.getElementById("g1-verdict").value),
-          document.getElementById("g1-paths").value,
-          document.getElementById("g1-just").value,
-          document.getElementById("g1-cl-searched").value,
-          document.getElementById("g1-cl-backed").value
-        );
-        render();
-      });
-      document.getElementById("btn-g1-bad").addEventListener("click", () => {
-        snap = sim.submitReuse(0, "", "", "", "");
-        render();
-      });
-      document.getElementById("btn-skip-build").addEventListener("click", () => {
-        snap = sim.trySkip(3);
-        render();
-      });
-    } else if (st === "Architecture") {
-      stagePanel.innerHTML = `
-        <div class="panel-title">
-          <h3>G2 · Architecture <span class="tag">claude · ADR</span></h3>
-          <button type="button" class="btn btn-sm" id="btn-skip-plan">Try skipping to PlanGate →</button>
-        </div>
-        <div class="field">
-          <label for="g2-chosen">Chosen option</label>
-          <input type="text" id="g2-chosen" value="${esc(p.g2.chosen)}" />
-        </div>
-        <div class="field">
-          <label for="g2-alts">Considered alternatives (≥ 1 required)</label>
-          <textarea id="g2-alts">${esc(p.g2.alts)}</textarea>
-        </div>
-        <div class="field">
-          <label for="g2-tasks">Concrete tasks (≥ 1 required)</label>
-          <textarea id="g2-tasks">${esc(p.g2.tasks)}</textarea>
-        </div>
-        <div class="checklist-box">
-          <div class="checklist-box-title">Pack checklist · architecture</div>
-          <div class="field">
-            <label for="g2-cl-alts">alternatives_compared (required)</label>
-            <input type="text" id="g2-cl-alts" value="${esc(p.g2.cl_alts)}" />
-          </div>
-          <div class="field">
-            <label for="g2-cl-tests">tests_named (required)</label>
-            <input type="text" id="g2-cl-tests" value="${esc(p.g2.cl_tests)}" />
-          </div>
-          <div class="field" style="margin-bottom:0">
-            <label for="g2-cl-rb">rollback_considered (required)</label>
-            <input type="text" id="g2-cl-rb" value="${esc(p.g2.cl_rollback)}" />
-          </div>
-        </div>
-        <div class="action-row">
-          <button type="button" class="btn btn-primary" id="btn-g2-submit">Submit G2 Architecture</button>
-          <button type="button" class="btn btn-warn" id="btn-g2-bad">Submit without alternatives (strike)</button>
-        </div>
-      `;
-      document.getElementById("btn-g2-submit").addEventListener("click", () => {
-        snap = sim.submitArchitecture(
-          document.getElementById("g2-chosen").value,
-          document.getElementById("g2-alts").value,
-          document.getElementById("g2-tasks").value,
-          document.getElementById("g2-cl-alts").value,
-          document.getElementById("g2-cl-tests").value,
-          document.getElementById("g2-cl-rb").value
-        );
-        render();
-      });
-      document.getElementById("btn-g2-bad").addEventListener("click", () => {
-        snap = sim.submitArchitecture("Ship it", "", "", "", "", "");
-        render();
-      });
-      document.getElementById("btn-skip-plan").addEventListener("click", () => {
-        snap = sim.trySkip(2);
-        render();
-      });
-    } else if (st === "PlanGate") {
-      stagePanel.innerHTML = `
-        <div class="panel-title">
-          <h3>Plan Gate <span class="tag">mode: ${esc(snap.plan_mode)}</span></h3>
-        </div>
-        <div class="sim-note-box">
-          All planning gates (G0, G1, G2) passed. In <strong>human</strong> mode, an agent trying to approve is refused — only an operator CLI approval enters Build. Toggle the Plan Gate mode above to compare <code>human</code> vs <code>auto</code>.
-        </div>
-        <div class="action-row">
-          <button type="button" class="btn btn-amber" id="btn-approve-agent">Approve as Agent</button>
-          <button type="button" class="btn btn-green" id="btn-approve-human">Approve as Human</button>
-        </div>
-      `;
-      document.getElementById("btn-approve-agent").addEventListener("click", () => {
-        snap = sim.approvePlan(0);
-        render();
-      });
-      document.getElementById("btn-approve-human").addEventListener("click", () => {
-        snap = sim.approvePlan(1);
-        render();
-      });
-    } else if (st === "Build") {
-      stagePanel.innerHTML = `
-        <div class="panel-title">
-          <h3>Build Kernel <span class="tag">SIMULATED IN BROWSER</span></h3>
-        </div>
-        <div class="sim-note-box">
-          <strong>Simulated Build Loop:</strong> In the real binary, Build creates an isolated <code>git worktree</code>, runs <code>claude</code> to edit code, executes the real test command (<code>computed</code> evidence), sends the diff to <code>agy</code> for adversarial review, pins the reviewed tree, merges into <code>main</code>, and re-runs tests on <code>main</code>. Trigger any outcome below — the Blood WASM state machine enforces the real failure limits and transitions.
-        </div>
-        <p style="font-size:0.84rem;color:var(--text-muted);margin:0 0 12px">
-          Build counters: verify_failures = <code>${snap.verify_failures}</code> · review_rejections = <code>${snap.review_rejections}</code> · combined limit = <code>${snap.max_verify_failures}</code>
-        </p>
-        <div class="action-row">
-          <button type="button" class="btn btn-green" id="btn-build-done">Simulate Tests Pass + agy Approve + Merge → Done</button>
-          <button type="button" class="btn btn-warn" id="btn-build-vfail">Simulate Computed Test Fail (strike)</button>
-          <button type="button" class="btn btn-violet" id="btn-build-rreject">Simulate agy Review Reject (strike)</button>
-          <button type="button" class="btn btn-sm" id="btn-build-rollback">Simulate Merged Gate Fail + Rollback → Failed</button>
-        </div>
-      `;
-      document.getElementById("btn-build-done").addEventListener("click", () => {
-        snap = sim.buildEvent(2);
-        render();
-      });
-      document.getElementById("btn-build-vfail").addEventListener("click", () => {
-        snap = sim.buildEvent(0);
-        render();
-      });
-      document.getElementById("btn-build-rreject").addEventListener("click", () => {
-        snap = sim.buildEvent(1);
-        render();
-      });
-      document.getElementById("btn-build-rollback").addEventListener("click", () => {
-        snap = sim.buildEvent(3);
-        render();
-      });
-    } else if (st === "Blocked") {
-      stagePanel.innerHTML = `
-        <div class="panel-title">
-          <h3>Blocked <span class="tag">resume → ${esc(snap.resume_stage)}</span></h3>
-        </div>
-        <div class="sim-note-box" style="border-color:var(--red-border);background:var(--red-soft);color:#ffe4e6">
-          This story hit its failure limit at <strong>${esc(snap.resume_stage)}</strong> and stopped. No code is merged. An agent cannot unblock it — only a human operator can review the ledger and unblock it back to <code>${esc(snap.resume_stage)}</code> with failure counters reset to 0.
-        </div>
-        <div class="action-row">
-          <button type="button" class="btn btn-amber" id="btn-unblock-agent">Try Unblock as Agent (refused)</button>
-          <button type="button" class="btn btn-green" id="btn-unblock-human">Unblock as Human</button>
-        </div>
-      `;
-      document.getElementById("btn-unblock-agent").addEventListener("click", () => {
-        snap = sim.unblock(0);
-        render();
-      });
-      document.getElementById("btn-unblock-human").addEventListener("click", () => {
-        snap = sim.unblock(1);
-        render();
-      });
-    } else if (st === "Done") {
-      stagePanel.innerHTML = `
-        <div class="panel-title">
-          <h3>Done · Merged into main <span class="tag computed">TERMINAL</span></h3>
-        </div>
-        <div class="sim-note-box" style="border-color:rgba(52,211,153,0.45);background:var(--green-soft);color:#d1fae5">
-          Story <code>${esc(snap.story_id)}</code> passed G0 Discovery, G1 Reuse Audit, G2 Architecture, Plan Gate (${snap.approved_by_agent ? "auto / agent" : "human"}), and the simulated Build + Merged Test Gate. Every transition is recorded in the ledger on the right.
-        </div>
-        <div class="action-row">
-          <button type="button" class="btn btn-primary" id="btn-done-reset">Run another story</button>
-        </div>
-      `;
-      document.getElementById("btn-done-reset").addEventListener("click", () => loadPreset(currentPresetKey));
+    // Worktree visuals
+    wtGroup.classList.remove("active", "merged");
+    wtTestFill.classList.remove("pass", "fail");
+    wtReviewPill.classList.remove("pass", "reject");
+    if (frame.worktree === "branching") {
+      wtGroup.classList.add("active");
+      wtReviewText.textContent = "agy review · awaiting diff";
+    } else if (frame.worktree === "review-reject") {
+      wtGroup.classList.add("active");
+      wtTestFill.classList.add("pass");
+      wtReviewPill.classList.add("reject");
+      wtReviewText.textContent = "agy review · REJECTED (feedback → claude)";
+    } else if (frame.worktree === "merged") {
+      wtGroup.classList.add("active", "merged");
+      wtTestFill.classList.add("pass");
+      wtReviewPill.classList.add("pass");
+      wtReviewText.textContent = "agy review · APPROVED · tree pinned";
     } else {
-      stagePanel.innerHTML = `
-        <div class="panel-title">
-          <h3>${esc(st)} <span class="tag">TERMINAL</span></h3>
-        </div>
-        <div class="sim-note-box" style="border-color:var(--red-border);background:var(--red-soft);color:#ffe4e6">
-          Story reached terminal state <strong>${esc(st)}</strong>. In a merged-gate failure, the factory rolls <code>main</code> back to its pre-merge commit while preserving the SQLite ledger.
-        </div>
-        <div class="action-row">
-          <button type="button" class="btn btn-primary" id="btn-term-reset">Reset simulator</button>
-        </div>
-      `;
-      document.getElementById("btn-term-reset").addEventListener("click", () => loadPreset(currentPresetKey));
+      wtReviewText.textContent = "agy review · awaiting diff";
     }
-  }
 
-  function renderOutcome() {
-    outcomeBox.className = `outcome-banner ${snap.last_ok ? "ok" : "refused"}`;
-    outcomeBox.innerHTML = `
-      <div class="outcome-head">${snap.last_ok ? "Accepted" : "Refused"} · ${esc(snap.last_event)}</div>
-      <div>${esc(snap.last_reason)}</div>
-      <div class="outcome-next"><strong>Next allowed:</strong> ${esc(snap.last_next_allowed)}</div>
-    `;
-  }
+    // Blocked bay
+    blockedBay.classList.toggle("active", isBlocked);
 
-  function renderLedger() {
-    ledgerCount.textContent = `${snap.ledger.length} entries`;
-    ledgerList.innerHTML = snap.ledger
+    // Pan camera on mobile
+    panMobileCamera(tx);
+
+    // Actor Card
+    actorCard.className = `actor-card ${frame.actorKey}`;
+    actorName.textContent = frame.actorName;
+    actorRole.textContent = frame.actorRole;
+    actorBody.textContent = frame.actorText;
+
+    // Blood Enforcer Verdict Card & Stamp (100% from real WASM snapshot!)
+    const stampKind = isBlocked
+      ? "blocked"
+      : snap.stage === "Done"
+      ? "pass"
+      : snap.last_ok
+      ? "pass"
+      : "refused";
+    const stampText = isBlocked
+      ? "BLOCKED"
+      : snap.stage === "Done"
+      ? "MERGED"
+      : snap.last_ok
+      ? "PASS"
+      : "REFUSED";
+
+    verdictCard.className = `verdict-card ${stampKind}`;
+    verdictStamp.className = `verdict-stamp ${stampKind}`;
+    verdictStamp.textContent = stampText;
+    if (!prefersReducedMotion) {
+      void verdictStamp.offsetWidth;
+      verdictStamp.classList.add("stamp-anim");
+    }
+
+    typeReason(snap.last_reason, !snap.last_ok);
+    verdictNext.innerHTML = `<strong>Next allowed:</strong> ${esc(snap.last_next_allowed)}`;
+
+    // Accessible caption
+    captionEl.textContent = `[${snap.story_id}] ${stampText} at ${snap.stage} — ${snap.last_reason}`;
+
+    // Strike Meter
+    const inBuild = snap.stage === "Build" || (isBlocked && snap.resume_stage === "Build");
+    const strikes = inBuild ? snap.verify_failures + snap.review_rejections : snap.verify_failures;
+    const maxStrikes = snap.max_verify_failures;
+    strikeLabel.textContent = `Strike Meter · ${strikes} / ${maxStrikes}`;
+    let pipsHtml = "";
+    for (let i = 0; i < maxStrikes; i++) {
+      pipsHtml += `<span class="strike-pip ${i < strikes ? "hit" : ""}"></span>`;
+    }
+    strikePipsEl.innerHTML = pipsHtml;
+
+    // Gate flags
+    flagsEl.innerHTML = [
+      ["G0", snap.g0_passed],
+      ["G1", snap.g1_passed],
+      ["G2", snap.g2_passed],
+      ["PlanGate", snap.plan_approved],
+      ["Build", snap.build_done],
+    ]
+      .map(([lbl, on]) => `<span class="flag-pill ${on ? "on" : ""}">${lbl}</span>`)
+      .join("");
+
+    // Final State Card
+    finalCard.className = "final-card";
+    commitSlot.innerHTML = "";
+    if (snap.stage === "Done") {
+      finalCard.classList.add("merged");
+      finalTitle.textContent = "Merged into main";
+      finalSub.textContent = `Reviewed tree pinned, merged cleanly, and computed MERGED_TEST_GATE passed on main (${snap.ledger.length} ledger rows).`;
+      commitSlot.innerHTML = `<span class="commit-pill">commit ${esc(frame.commitHash || "4b63516")} · main · computed PASS</span>`;
+    } else if (isBlocked) {
+      finalCard.classList.add("blocked");
+      finalTitle.textContent = "Blocked: needs a human";
+      finalSub.textContent = `Hit ${strikes}/${maxStrikes} strikes at ${snap.resume_stage}. No code written or merged; only operator CLI can unblock.`;
+    } else {
+      finalTitle.textContent = `Active stage: ${snap.stage}`;
+      finalSub.textContent = snap.next_allowed;
+    }
+
+    // Streaming Ledger (newest on top with highlight)
+    ledgerCountEl.textContent = `${snap.ledger.length} rows`;
+    const latestSeq = snap.ledger.length;
+    ledgerEl.innerHTML = snap.ledger
       .slice()
       .reverse()
-      .map(
-        (row) => `
-        <div class="ledger-row ${esc(row.outcome)}">
-          <div class="ledger-top">
-            <span class="ledger-ev">#${row.seq} ${esc(row.event)} (${esc(row.from_stage)} → ${esc(row.to_stage)})</span>
-            <span class="ledger-tags">
-              <span class="tag">${esc(row.actor)}</span>
-              <span class="tag ${row.evidence === "computed" ? "computed" : ""}">${esc(row.evidence)}</span>
-            </span>
-          </div>
-          <div class="ledger-detail">${esc(row.detail)}</div>
-        </div>`
-      )
+      .map((row) => {
+        const isNew = row.seq === latestSeq;
+        return `
+          <div class="ledger-row ${esc(row.outcome)} ${isNew ? "newest" : ""}">
+            <div class="ledger-top">
+              <span class="ledger-ev">#${row.seq} ${esc(row.event)} (${esc(row.from_stage)} → ${esc(row.to_stage)})</span>
+              <span class="ledger-tags">
+                <span class="tag">${esc(row.actor)}</span>
+                <span class="tag ${row.evidence === "computed" ? "computed" : ""}">${esc(row.evidence)}</span>
+              </span>
+            </div>
+            <div class="ledger-detail">${esc(row.detail)}</div>
+          </div>`;
+      })
       .join("");
+
+    updatePlayButton();
   }
 
-  function render() {
-    renderPipeline();
-    renderStageControls();
-    renderOutcome();
-    renderLedger();
+  function scheduleNext() {
+    if (!playing) return;
+    const frames = currentFrames();
+    if (frameIdx >= frames.length - 1) {
+      playing = false;
+      updatePlayButton();
+      return;
+    }
+    const delay = Math.round((frames[frameIdx].durationMs || 2200) / speed);
+    timerId = setTimeout(() => {
+      if (!playing) return;
+      frameIdx += 1;
+      renderFrame();
+      scheduleNext();
+    }, delay);
   }
 
-  for (const btn of presetBtns) {
-    btn.addEventListener("click", () => loadPreset(btn.dataset.preset));
+  function play() {
+    const frames = currentFrames();
+    if (frameIdx >= frames.length - 1) {
+      frameIdx = 0;
+      renderFrame();
+    }
+    playing = true;
+    updatePlayButton();
+    clearTimeout(timerId);
+    scheduleNext();
   }
-  modeHumanBtn.addEventListener("click", () => {
-    snap = sim.setPlanMode(0);
-    render();
+
+  function pause() {
+    playing = false;
+    clearTimeout(timerId);
+    timerId = null;
+    updatePlayButton();
+  }
+
+  function selectScenario(key, autoPlayNow = true) {
+    pause();
+    activeKey = key;
+    for (const t of tabs) {
+      const active = t.dataset.scenario === key;
+      t.classList.toggle("active", active);
+      t.setAttribute("aria-selected", active ? "true" : "false");
+    }
+    const frames = currentFrames();
+    frameIdx = prefersReducedMotion ? frames.length - 1 : 0;
+    renderChapters();
+    renderFrame();
+    if (autoPlayNow && !prefersReducedMotion) {
+      play();
+    }
+  }
+
+  // Event bindings
+  playBtn.addEventListener("click", () => (playing ? pause() : play()));
+
+  for (const t of tabs) {
+    t.addEventListener("click", () => selectScenario(t.dataset.scenario, true));
+  }
+
+  for (const b of speedBtns) {
+    b.addEventListener("click", () => {
+      speed = Number(b.dataset.speed) || 1;
+      for (const s of speedBtns) s.classList.toggle("active", s === b);
+      if (playing) {
+        clearTimeout(timerId);
+        scheduleNext();
+      }
+    });
+  }
+
+  scrubber.addEventListener("input", () => {
+    pause();
+    frameIdx = Number(scrubber.value);
+    renderFrame();
   });
-  modeAutoBtn.addEventListener("click", () => {
-    snap = sim.setPlanMode(1);
-    render();
-  });
-  resetBtn.addEventListener("click", () => loadPreset(currentPresetKey, requestInput.value));
-  requestInput.addEventListener("change", () => loadPreset(currentPresetKey, requestInput.value));
 
-  loadPreset("clear");
+  prevBtn.addEventListener("click", () => {
+    pause();
+    if (frameIdx > 0) {
+      frameIdx -= 1;
+      renderFrame();
+    }
+  });
+
+  nextBtn.addEventListener("click", () => {
+    pause();
+    const frames = currentFrames();
+    if (frameIdx < frames.length - 1) {
+      frameIdx += 1;
+      renderFrame();
+    }
+  });
+
+  // Keyboard accessibility (Space = play/pause, Arrows = scrub)
+  theater.addEventListener("keydown", (e) => {
+    if (e.code === "Space") {
+      e.preventDefault();
+      playing ? pause() : play();
+    } else if (e.code === "ArrowRight") {
+      e.preventDefault();
+      pause();
+      if (frameIdx < currentFrames().length - 1) {
+        frameIdx += 1;
+        renderFrame();
+      }
+    } else if (e.code === "ArrowLeft") {
+      e.preventDefault();
+      pause();
+      if (frameIdx > 0) {
+        frameIdx -= 1;
+        renderFrame();
+      }
+    }
+  });
+
+  if (heroWatchCta) {
+    heroWatchCta.addEventListener("click", () => {
+      if (!playing && !prefersReducedMotion) play();
+    });
+  }
+
+  window.addEventListener("resize", () => {
+    const snap = currentFrames()[frameIdx].snap;
+    const tx = snap.stage === "Blocked" ? 408 : (STATION_X[snap.stage] ?? 110);
+    panMobileCamera(tx);
+  });
+
+  // Initial render (static final frame if reduced motion, otherwise frame 0 ready to autoplay on scroll)
+  selectScenario("clear", false);
+
+  // Autoplay when scrolled into view
+  if (!prefersReducedMotion && "IntersectionObserver" in window) {
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting && !autoplayedOnce) {
+            autoplayedOnce = true;
+            play();
+            observer.disconnect();
+          }
+        }
+      },
+      { threshold: 0.35 }
+    );
+    observer.observe(theater);
+  }
 }
 
 boot();

@@ -16,7 +16,7 @@
         <span>Transfusion Factory</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
-        <a href="#simulator">Simulator</a>
+        <a href="#simulator">Live Demo</a>
         <a href="#how-it-works">How it works</a>
         <a href="#failures">Failure modes</a>
         <a href="#three-doors">Three doors</a>
@@ -36,7 +36,7 @@
           A feature request goes in. Verified, merged code comes out. AI agents propose — a single Blood binary enforces every gate, runs real tests, and records every decision.
         </p>
         <div class="hero-actions">
-          <a class="btn btn-primary" href="#simulator">Try the live WASM simulator</a>
+          <a class="btn btn-primary" href="#simulator" id="hero-watch-cta">Watch the live WASM demo</a>
           <a class="btn" href="#how-it-works">How the gates work</a>
           <a class="btn" href="#proof">Trials &amp; 5 audit rounds</a>
         </div>
@@ -66,84 +66,276 @@
       </div>
     </section>
 
-    <!-- 2. INTERACTIVE WASM SIMULATOR -->
+    <!-- 2. CINEMATIC AUTOPLAYING BLOOD WASM SIMULATOR -->
     <section id="simulator">
       <div class="container">
-        <div class="eyebrow">Interactive Blood → WebAssembly</div>
-        <h2>Live Gate State Machine Simulator</h2>
+        <div class="eyebrow">Interactive Blood → WebAssembly Visualization</div>
+        <h2>Watch the Gate Engine Run Live</h2>
         <p class="section-intro">
-          This runs the factory's real <code>src/sdlc.blood</code> transition and validation rules compiled directly to <code>wasm32-unknown-unknown</code>. Pick a preset or write your own request, submit or skip evidence, watch strikes accumulate to <strong>Blocked</strong>, and test human-only unblocking. No backend and no AI agents run here.
+          Every transition, refusal reason, strike count, and ledger row below is precomputed at load by the factory's real <code>src/sdlc.blood</code> compiled to <code>wasm32-unknown-unknown</code>. Press Play or pick a scenario — no backend, no fake JS rules.
         </p>
 
-        <div class="sim-shell">
-          <div class="sim-meta-bar">
-            <span id="wasm-status" class="wasm-pill loading">
-              <span class="wasm-dot"></span>Loading Blood WASM module…
+        <div class="theater" id="sim-theater" tabindex="0" aria-label="Transfusion Factory live Blood WASM pipeline visualization">
+          <div class="theater-topbar">
+            <div class="scenario-tabs" role="tablist" aria-label="Pipeline scenarios">
+              <button type="button" class="scenario-tab active" role="tab" aria-selected="true" data-scenario="clear">Clear feature → Merged</button>
+              <button type="button" class="scenario-tab" role="tab" aria-selected="false" data-scenario="vague">Vague "enterprise-ready" → Blocked</button>
+              <button type="button" class="scenario-tab" role="tab" aria-selected="false" data-scenario="duplicate">Duplicate feature → Reuse Audit</button>
+            </div>
+            <span id="wasm-status" class="wasm-badge loading">
+              <span class="wasm-dot"></span>Loading Blood WASM…
             </span>
-            <div class="sim-controls-top">
-              <div class="mode-toggle" role="group" aria-label="Plan gate mode">
-                <button type="button" id="mode-human" class="active">PlanGate: human</button>
-                <button type="button" id="mode-auto">PlanGate: auto</button>
+          </div>
+
+          <div class="stage-wrap">
+            <div class="stage-header-row">
+              <div class="request-chip">
+                <code id="sim-story-id">STORY-CLEAR</code>
+                <span id="sim-request-text" class="request-chip-text">Add a --json flag to the CLI, with unit tests</span>
               </div>
-              <button type="button" class="btn btn-sm" id="sim-reset">Reset story</button>
-            </div>
-          </div>
-
-          <div class="preset-row">
-            <div class="field" style="margin-bottom:0">
-              <label for="sim-request">Feature request</label>
-              <input type="text" id="sim-request" value="Add a --json flag to the CLI, with unit tests" />
-            </div>
-            <div class="preset-buttons" role="group" aria-label="Request presets">
-              <button type="button" class="btn btn-sm preset-btn active" data-preset="clear">Clear feature</button>
-              <button type="button" class="btn btn-sm preset-btn" data-preset="vague">Vague ("enterprise-ready")</button>
-              <button type="button" class="btn btn-sm preset-btn" data-preset="duplicate">Duplicate feature</button>
-            </div>
-          </div>
-
-          <div class="pipeline-track" aria-label="Story lifecycle stages">
-            <div class="stage-node" data-stage="Discovery">
-              <div class="stage-code">G0</div>
-              <div class="stage-name">Discovery</div>
-            </div>
-            <div class="stage-node" data-stage="ReuseAudit">
-              <div class="stage-code">G1</div>
-              <div class="stage-name">Reuse Audit</div>
-            </div>
-            <div class="stage-node" data-stage="Architecture">
-              <div class="stage-code">G2</div>
-              <div class="stage-name">Architecture</div>
-            </div>
-            <div class="stage-node stage-plan" data-stage="PlanGate">
-              <div class="stage-code">Gate</div>
-              <div class="stage-name">Plan Gate</div>
-            </div>
-            <div class="stage-node" data-stage="Build">
-              <div class="stage-code">Worktree</div>
-              <div class="stage-name">Build</div>
-            </div>
-            <div class="stage-node stage-done" data-stage="Done">
-              <div class="stage-code">Merged</div>
-              <div class="stage-name">Done</div>
-            </div>
-          </div>
-
-          <div class="side-states">
-            <div id="sim-strikes" class="strike-meter">Strikes (0/3)</div>
-            <span id="sim-stage-badge" class="status-pill">Stage: Discovery</span>
-          </div>
-
-          <div class="sim-grid">
-            <div>
-              <div id="sim-stage-panel" class="sim-panel"></div>
-              <div id="sim-outcome" class="outcome-banner ok" aria-live="polite"></div>
-            </div>
-            <div class="sim-panel">
-              <div class="panel-title">
-                <h3>Append-Only Decision Ledger</h3>
-                <span id="sim-ledger-count" class="tag">0 entries</span>
+              <div class="stage-mode-pills">
+                <span id="sim-plan-pill" class="meta-pill plan-human">PlanGate: human</span>
+                <span id="sim-step-counter" class="meta-pill">Step 1 / 8</span>
               </div>
-              <div id="sim-ledger" class="ledger-list"></div>
+            </div>
+
+            <div class="svg-camera" id="svg-camera">
+              <div class="svg-track-inner" id="svg-track-inner">
+                <svg id="sim-svg" viewBox="0 0 1040 326" role="img" aria-label="Animated pipeline showing request token moving across G0 Discovery, G1 Reuse Audit, G2 Architecture, Plan Gate, Build git worktree, and Merged into main">
+                  <defs>
+                    <linearGradient id="rail-grad" x1="0" y1="0" x2="1" y2="0">
+                      <stop offset="0%" stop-color="#38bdf8" />
+                      <stop offset="52%" stop-color="#c084fc" />
+                      <stop offset="78%" stop-color="#f43f5e" />
+                      <stop offset="100%" stop-color="#34d399" />
+                    </linearGradient>
+                    <radialGradient id="token-glow" cx="50%" cy="50%" r="50%">
+                      <stop offset="0%" stop-color="#ffffff" />
+                      <stop offset="45%" stop-color="#fb7185" />
+                      <stop offset="100%" stop-color="#e11d48" stop-opacity="0" />
+                    </radialGradient>
+                    <filter id="glow-soft" x="-50%" y="-50%" width="200%" height="200%">
+                      <feGaussianBlur stdDeviation="4" result="blur" />
+                      <feMerge>
+                        <feMergeNode in="blur" />
+                        <feMergeNode in="SourceGraphic" />
+                      </feMerge>
+                    </filter>
+                  </defs>
+
+                  <!-- Git Worktree Branch-off & Merge-back above Build -->
+                  <g id="wt-group" class="wt-group">
+                    <path class="wt-branch-path" d="M 676 214 C 676 125, 650 50, 676 50" fill="none" stroke="#f59e0b" stroke-width="2.4" stroke-linecap="round" />
+                    <path class="wt-merge-path" d="M 908 50 C 932 50, 840 125, 840 214" fill="none" stroke="#34d399" stroke-width="2.4" stroke-linecap="round" />
+                    <rect x="676" y="16" width="232" height="68" rx="10" fill="#131729" stroke="#364066" stroke-width="1.3" />
+                    <text x="690" y="35" fill="#fde68a" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">git worktree · factory/story</text>
+                    <text x="690" y="53" fill="#98a3c2" font-family="ui-monospace, monospace" font-size="9.5">TEST_GATE</text>
+                    <rect x="752" y="44" width="142" height="10" rx="5" fill="#1e243d" />
+                    <rect id="wt-test-fill" x="752" y="44" width="142" height="10" rx="5" fill="#34d399" />
+                    <g id="wt-review-pill">
+                      <text x="690" y="72" fill="#c7d2fe" font-family="ui-monospace, monospace" font-size="9.5" id="wt-review-text">agy review · awaiting diff</text>
+                    </g>
+                  </g>
+
+                  <!-- Connector pins from stations down to main rail -->
+                  <g stroke="#2a3250" stroke-width="2">
+                    <line x1="110" y1="186" x2="110" y2="214" />
+                    <line x1="272" y1="186" x2="272" y2="214" />
+                    <line x1="434" y1="186" x2="434" y2="214" />
+                    <line x1="596" y1="186" x2="596" y2="214" />
+                    <line x1="758" y1="186" x2="758" y2="214" />
+                    <line x1="925" y1="186" x2="925" y2="214" />
+                  </g>
+
+                  <!-- Main Branch Rail (cleanly below station boxes — zero text overlap!) -->
+                  <line x1="76" y1="214" x2="964" y2="214" stroke="#222842" stroke-width="5" stroke-linecap="round" />
+                  <line id="rail-progress" x1="76" y1="214" x2="110" y2="214" stroke="url(#rail-grad)" stroke-width="5" stroke-linecap="round" />
+                  <text x="24" y="218" fill="#6f7a9c" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">main</text>
+
+                  <!-- Rail station ticks -->
+                  <g fill="#364066">
+                    <circle cx="110" cy="214" r="4" />
+                    <circle cx="272" cy="214" r="4" />
+                    <circle cx="434" cy="214" r="4" />
+                    <circle cx="596" cy="214" r="4" />
+                    <circle cx="758" cy="214" r="4" />
+                    <circle cx="925" cy="214" r="4" />
+                  </g>
+
+                  <!-- Blocked Side Track & Bay -->
+                  <g id="blocked-bay">
+                    <path d="M 110 214 L 110 280 L 408 280" fill="none" stroke="#f43f5e" stroke-width="2" stroke-dasharray="5 5" />
+                    <rect x="424" y="252" width="248" height="54" rx="10" fill="#240e19" stroke="#f43f5e" stroke-width="1.6" />
+                    <g transform="translate(442, 267)">
+                      <rect x="2" y="10" width="16" height="12" rx="2.5" fill="#f43f5e" />
+                      <path d="M 5 10 V 6 a 5 5 0 0 1 10 0 v 4" fill="none" stroke="#fda4af" stroke-width="2" />
+                    </g>
+                    <text x="470" y="275" fill="#ffe4e6" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">BLOCKED · 3/3 STRIKES</text>
+                    <text x="470" y="293" fill="#fda4af" font-family="-apple-system, sans-serif" font-size="10.5">Locked — only a human can unblock</text>
+                  </g>
+
+                  <!-- 6 Gate Stations (y=104..186) -->
+                  <g class="svg-station" data-st="Discovery" transform="translate(52, 104)">
+                    <rect class="svg-station-box" width="116" height="82" rx="11" />
+                    <text class="svg-station-code" x="14" y="24">G0</text>
+                    <text class="svg-station-name" x="14" y="45">Discovery</text>
+                    <text class="svg-station-sub" x="14" y="64">ACs &amp; scope</text>
+                    <g class="svg-check-badge" transform="translate(97, 19)">
+                      <circle r="9" fill="#10b981" />
+                      <path d="M -3.5 0.5 L -1 3 L 4 -2.5" fill="none" stroke="#06281e" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                    </g>
+                  </g>
+
+                  <g class="svg-station" data-st="ReuseAudit" transform="translate(214, 104)">
+                    <rect class="svg-station-box" width="116" height="82" rx="11" />
+                    <text class="svg-station-code" x="14" y="24">G1</text>
+                    <text class="svg-station-name" x="14" y="45">Reuse Audit</text>
+                    <text class="svg-station-sub" x="14" y="64">already exists?</text>
+                    <g class="svg-check-badge" transform="translate(97, 19)">
+                      <circle r="9" fill="#10b981" />
+                      <path d="M -3.5 0.5 L -1 3 L 4 -2.5" fill="none" stroke="#06281e" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                    </g>
+                  </g>
+
+                  <g class="svg-station" data-st="Architecture" transform="translate(376, 104)">
+                    <rect class="svg-station-box" width="116" height="82" rx="11" />
+                    <text class="svg-station-code" x="14" y="24">G2</text>
+                    <text class="svg-station-name" x="14" y="45">Architecture</text>
+                    <text class="svg-station-sub" x="14" y="64">ADR &amp; tasks</text>
+                    <g class="svg-check-badge" transform="translate(97, 19)">
+                      <circle r="9" fill="#10b981" />
+                      <path d="M -3.5 0.5 L -1 3 L 4 -2.5" fill="none" stroke="#06281e" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                    </g>
+                  </g>
+
+                  <g class="svg-station plan" data-st="PlanGate" transform="translate(538, 104)">
+                    <rect class="svg-station-box" width="116" height="82" rx="11" />
+                    <text class="svg-station-code" x="14" y="24">GATE</text>
+                    <text class="svg-station-name" x="14" y="45">Plan Gate</text>
+                    <text class="svg-station-sub" x="14" y="64">human / auto</text>
+                    <g class="svg-check-badge" transform="translate(97, 19)">
+                      <circle r="9" fill="#10b981" />
+                      <path d="M -3.5 0.5 L -1 3 L 4 -2.5" fill="none" stroke="#06281e" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                    </g>
+                  </g>
+
+                  <g class="svg-station" data-st="Build" transform="translate(700, 104)">
+                    <rect class="svg-station-box" width="116" height="82" rx="11" />
+                    <text class="svg-station-code" x="14" y="24">WORKTREE</text>
+                    <text class="svg-station-name" x="14" y="45">Build</text>
+                    <text class="svg-station-sub" x="14" y="64">code·test·review</text>
+                    <g class="svg-check-badge" transform="translate(97, 19)">
+                      <circle r="9" fill="#10b981" />
+                      <path d="M -3.5 0.5 L -1 3 L 4 -2.5" fill="none" stroke="#06281e" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                    </g>
+                  </g>
+
+                  <g class="svg-station" data-st="Done" transform="translate(862, 104)">
+                    <rect class="svg-station-box" width="126" height="82" rx="11" />
+                    <text class="svg-station-code" x="14" y="24">MAIN</text>
+                    <text class="svg-station-name" x="14" y="45">Merged</text>
+                    <text class="svg-station-sub" x="14" y="64">verified on main</text>
+                    <g class="svg-check-badge" transform="translate(107, 19)">
+                      <circle r="9" fill="#10b981" />
+                      <path d="M -3.5 0.5 L -1 3 L 4 -2.5" fill="none" stroke="#06281e" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                    </g>
+                  </g>
+
+                  <!-- Glowing Request Token riding cleanly along the rail -->
+                  <g id="sim-token" transform="translate(110, 214)" filter="url(#glow-soft)">
+                    <circle class="token-pulse" r="14" fill="none" stroke="#f43f5e" stroke-width="2" />
+                    <circle r="11" fill="url(#token-glow)" />
+                    <circle r="5.5" fill="#ffffff" />
+                  </g>
+                </svg>
+              </div>
+            </div>
+
+            <!-- Actor Proposal Card + Blood Enforcer Verdict Stamp -->
+            <div class="stage-hud">
+              <div id="sim-actor-card" class="actor-card claude">
+                <div class="actor-head">
+                  <span class="actor-identity"><span class="actor-dot"></span><span id="sim-actor-name">claude</span></span>
+                  <span id="sim-actor-role" class="actor-role">Proposes</span>
+                </div>
+                <div id="sim-actor-body" class="actor-body">Initializing Blood WASM state machine…</div>
+              </div>
+
+              <div id="sim-verdict-card" class="verdict-card pass">
+                <div class="verdict-head">
+                  <span class="verdict-label">Blood Enforcer · src/sdlc.blood</span>
+                  <span id="sim-verdict-stamp" class="verdict-stamp pass">READY</span>
+                </div>
+                <div id="sim-verdict-reason" class="verdict-reason">Waiting for WASM snapshot…</div>
+                <div id="sim-verdict-next" class="verdict-next"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Transport Bar -->
+          <div class="transport-bar">
+            <button type="button" id="sim-play-btn" class="play-btn" aria-label="Play simulation">
+              <svg id="play-icon" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.5l10 5.5-10 5.5z" /></svg>
+              <span id="play-label">Play</span>
+            </button>
+
+            <div class="timeline-wrap">
+              <input type="range" id="sim-scrubber" class="timeline-slider" min="0" max="7" value="0" aria-label="Scrub simulation timeline" />
+              <div id="sim-chapters" class="chapter-markers"></div>
+            </div>
+
+            <div class="transport-right">
+              <div class="speed-group" role="group" aria-label="Playback speed">
+                <button type="button" class="mini-btn active" data-speed="1">1×</button>
+                <button type="button" class="mini-btn" data-speed="2">2×</button>
+              </div>
+              <div class="step-group" role="group" aria-label="Manual step controls">
+                <button type="button" class="mini-btn" id="sim-prev" title="Previous step" aria-label="Previous step">←</button>
+                <button type="button" class="mini-btn" id="sim-next" title="Next step" aria-label="Next step">→</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Accessible Caption Strip -->
+          <div class="caption-strip">
+            <div id="sim-caption" aria-live="polite">Loading scenario…</div>
+            <div class="kbd-hint"><kbd>Space</kbd> Play/Pause · <kbd>←</kbd><kbd>→</kbd> Step</div>
+          </div>
+
+          <!-- Telemetry: Strike Meter + Final Card + Streaming Ledger -->
+          <div class="telemetry-grid">
+            <div class="telemetry-left">
+              <div class="meter-card">
+                <div class="meter-row">
+                  <span class="meter-title" id="sim-strike-label">Strike Meter · 0 / 3</span>
+                  <div class="strike-pips" id="sim-strike-pips">
+                    <span class="strike-pip"></span>
+                    <span class="strike-pip"></span>
+                    <span class="strike-pip"></span>
+                  </div>
+                </div>
+                <div class="flag-row" id="sim-flags">
+                  <span class="flag-pill">G0</span>
+                  <span class="flag-pill">G1</span>
+                  <span class="flag-pill">G2</span>
+                  <span class="flag-pill">PlanGate</span>
+                  <span class="flag-pill">Build</span>
+                </div>
+              </div>
+
+              <div id="sim-final-card" class="final-card">
+                <div class="final-card-title" id="sim-final-title">Pipeline in progress</div>
+                <div class="final-card-sub" id="sim-final-sub">Watch the request token travel through every deterministic Blood gate.</div>
+                <div id="sim-commit-slot"></div>
+              </div>
+            </div>
+
+            <div class="ledger-panel">
+              <div class="ledger-head">
+                <span class="meter-title">Append-Only SQLite Ledger (live WASM stream)</span>
+                <span id="sim-ledger-count" class="tag">0 rows</span>
+              </div>
+              <div id="sim-ledger" class="ledger-stream"></div>
             </div>
           </div>
         </div>
