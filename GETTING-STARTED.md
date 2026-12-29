@@ -2,7 +2,7 @@
 
 Welcome! This guide assumes you have **never used Docker, Git, PowerShell, or MCP before**. Follow the steps in order on Windows (macOS and Linux equivalents are noted along the way). Every step ends with a **"You should see..."** checkpoint so you always know it worked.
 
-> **New to the concept?** Read [HOW.md](HOW.md) for a visual tour of what the factory does, or try the live browser simulator at [drop.apsolut.dev/transfusion-factory](https://drop.apsolut.dev/transfusion-factory/).
+> **New to the concept?** Read [HOW.md](HOW.md) for a visual tour of what the factory does, or try the live browser simulator at [transfusion.apsolut.dev](https://transfusion.apsolut.dev/).
 
 ---
 

@@ -14,11 +14,12 @@ A gated software factory and SDLC harness written in <a href="https://blood-lang
   <img alt="Docker ready" src="https://img.shields.io/badge/Docker-ready-2496ed?logo=docker&logoColor=white">
   <img alt="pre-alpha" src="https://img.shields.io/badge/status-pre--alpha-orange">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <a href="https://transfusion.apsolut.dev/"><img alt="Website: transfusion.apsolut.dev" src="https://img.shields.io/badge/website-transfusion.apsolut.dev-f43f5e"></a>
 </p>
 
 <p align="center">
-  <a href="https://drop.apsolut.dev/transfusion-factory/"><b>▶ Live demo</b></a> &nbsp;·&nbsp;
-  <a href="https://drop.apsolut.dev/transfusion-factory/getting-started.html"><b>🚀 Get started</b></a> &nbsp;·&nbsp;
+  <a href="https://transfusion.apsolut.dev/"><b>▶ Live demo</b></a> &nbsp;·&nbsp;
+  <a href="https://transfusion.apsolut.dev/getting-started.html"><b>🚀 Get started</b></a> &nbsp;·&nbsp;
   <a href="HOW.md"><b>📖 How it works</b></a> &nbsp;·&nbsp;
   <a href="#docker"><b>🐳 Docker</b></a>
 </p>
@@ -30,10 +31,10 @@ A gated software factory and SDLC harness written in <a href="https://blood-lang
 ## See it run
 
 <p align="center">
-  <a href="https://drop.apsolut.dev/transfusion-factory/"><img src="docs/img/sim-demo.gif" alt="The landing-page simulator playing a clear feature request from Discovery to Merged" width="960"></a>
+  <a href="https://transfusion.apsolut.dev/"><img src="docs/img/sim-demo.gif" alt="The landing-page simulator playing a clear feature request from Discovery to Merged" width="960"></a>
 </p>
 
-<p align="center"><sub>The <a href="https://drop.apsolut.dev/transfusion-factory/">live simulator</a> autoplays a clear request ("Add a <code>--json</code> flag to the CLI, with unit tests") from G0 Discovery to Merged. Every verdict comes from the factory's real gate state machine (<code>src/sdlc.blood</code>), compiled to WebAssembly.</sub></p>
+<p align="center"><sub>The <a href="https://transfusion.apsolut.dev/">live simulator</a> autoplays a clear request ("Add a <code>--json</code> flag to the CLI, with unit tests") from G0 Discovery to Merged. Every verdict comes from the factory's real gate state machine (<code>src/sdlc.blood</code>), compiled to WebAssembly.</sub></p>
 
 <table>
   <tr>
@@ -71,7 +72,7 @@ copy .env.example .env
 docker compose --profile http up -d --build
 ```
 
-Then connect your AI tool using the [beginner guide](https://drop.apsolut.dev/transfusion-factory/getting-started.html) ([GETTING-STARTED.md](GETTING-STARTED.md)), which walks through Docker Desktop, the token, and Claude Code, Codex, Agy and Grok step by step. More Docker options are under [Docker details & env vars](#docker).
+Then connect your AI tool using the [beginner guide](https://transfusion.apsolut.dev/getting-started.html) ([GETTING-STARTED.md](GETTING-STARTED.md)), which walks through Docker Desktop, the token, and Claude Code, Codex, Agy and Grok step by step. More Docker options are under [Docker details & env vars](#docker).
 
 ---
 
@@ -536,7 +537,7 @@ scripts/               mcp_smoke.sh, guard_smoke.sh
 audits/                independent claude / agy audit rounds 1–5
 examples/mcp-clients/  ready-made MCP configs and role configs
 docs/img/              images used by HOW.md and this README
-web/                   landing page + Blood WASM gate simulator (web/build.sh)
+web/                   landing page + Blood WASM gate simulator (web/build.sh); web/wrangler.jsonc deploys web/site to transfusion.apsolut.dev
 ```
 
 </details>
@@ -546,8 +547,8 @@ web/                   landing page + Blood WASM gate simulator (web/build.sh)
 <p align="center"><sub><b>Pre-alpha.</b> Blood 0.0.26 is pre-alpha; its ownership checker has known gaps and its cryptography/TLS are unaudited. Transfusion Factory uses no Blood TLS or crypto, but it is an experiment and a lab tool, not for mission-critical production backends.</sub></p>
 
 <p align="center">
-  <a href="https://drop.apsolut.dev/transfusion-factory/">Live demo</a> ·
-  <a href="https://drop.apsolut.dev/transfusion-factory/getting-started.html">Beginner guide</a> ·
+  <a href="https://transfusion.apsolut.dev/">Live demo</a> ·
+  <a href="https://transfusion.apsolut.dev/getting-started.html">Beginner guide</a> ·
   <a href="HOW.md">HOW.md</a> ·
   <a href="GETTING-STARTED.md">GETTING-STARTED.md</a> ·
   <a href="examples/mcp-clients/">MCP client configs</a> ·

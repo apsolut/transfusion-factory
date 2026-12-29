@@ -1,0 +1,23 @@
+// Transfusion Factory landing site -> https://transfusion.apsolut.dev
+// Serves the committed web/site as static assets; CI does not rebuild the WASM.
+// worker.js only maps "/" to index.html, because html_handling "none" is needed so that
+// /getting-started.html stays a 200 instead of redirecting to /getting-started.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "transfusion-factory-site",
+  "main": "./worker.js",
+  "compatibility_date": "2026-12-01",
+  "account_id": "dd5bfb212951a60bee297a00e10f2b08",
+  "assets": {
+    "directory": "./site",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "html_handling": "none",
+    "not_found_handling": "none"
+  },
+  "routes": [
+    { "pattern": "transfusion.apsolut.dev", "custom_domain": true }
+  ],
+  "workers_dev": false,
+  "preview_urls": false
+}
