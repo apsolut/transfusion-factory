@@ -1,0 +1,264 @@
+/// Round-2 audit guard tests: review diff completeness (R2-3), dirty-main detection (R2-4),
+/// pinned-repo enforcement (R2-2), empty test command resolution (R2-1), and ledger migration.
+namespace blood_factory
+
+priv fn sh(cwd: str, script: str) -> i64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = std.sys.Process.run_status(std.sys.Command {
+        program: "sh",
+        args: ["-c", script.clone()],
+        cwd: cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30_000_000_000,
+    })?
+    exit_code_of(out.status)
+}
+
+priv fn sh_out(cwd: str, script: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = std.sys.Process.run_status(std.sys.Command {
+        program: "sh",
+        args: ["-c", script.clone()],
+        cwd: cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30_000_000_000,
+    })?
+    std.text.trim(out.stdout)
+}
+
+priv fn guard_init_repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let ec = sh(dir, "git init -q -b main && git config user.email t@t && git config user.name t && echo base > base.txt && git add -A && git commit -q -m base")?
+    assert ec == 0
+}
+
+/// Puts a story directly into PlanGate-approved Build stage with pinned meta.
+priv fn seed_build_story(id: str, repo: str, test_cmd: str) needs { sql.Db } fails { sql.Error } {
+    let s0 = StoryState.initial(.Auto, 3, 3)
+    let s = StoryState {
+        stage: .Build,
+        g0_passed: true,
+        g1_passed: true,
+        g2_passed: true,
+        plan_approved: true,
+        approved_by_agent: true,
+        ..s0
+    }
+    ledger_put_story(id.clone(), "guard", "guard test story", "default-sdlc", s, 1)?
+    ledger_put_story_meta(id.clone(), repo, test_cmd, "factory/${id}")?
+}
+
+test "guards R2-3: reviewer diff is the staged diff vs base, shows long new files, binaries, deps, and flags oversized diffs" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-diff")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        guard_init_repo(repo.clone())?
+        let base = sh_out(repo.clone(), "git rev-parse HEAD")?
+        // coder commits part of its work, leaves a >200 line new file, a binary, a dep dir, and a file with a space
+        let ec = sh(repo.clone(), "echo committed > committed.txt && git add -A && git commit -qm coder-commit && seq 1 350 > long_new.txt && printf 'a\\0b' > blob.bin && mkdir -p node_modules && echo dep > node_modules/dep.js && echo spaced > 'with space.txt' && rm -f base.txt")?
+        assert ec == 0
+
+        let rd = collect_worktree_diff(repo.clone(), base.clone())
+        assert rd.complete
+        assert std.text.contains(rd.text, "+committed")
+        assert std.text.contains(rd.text, "+350")
+        assert !std.text.contains(rd.text, "TRUNCATED")
+        assert std.text.contains(rd.text, "blob.bin") && std.text.contains(rd.text, "+a")
+        assert std.text.contains(rd.text, "node_modules/dep.js")
+        assert std.text.contains(rd.text, "with space.txt")
+        assert std.text.contains(rd.text, "deleted file")
+        assert std.text.contains(rd.text, "nothing omitted")
+
+        let empty = collect_worktree_diff(repo.clone(), "")
+        assert !empty.complete
+
+        // Oversized diff -> incomplete (rejected), never silently trimmed
+        let ec2 = sh(repo.clone(), "seq 1 6000 | sed 's/^/line-padding-padding-padding-/' > huge.txt")?
+        assert ec2 == 0
+        let big = collect_worktree_diff(repo.clone(), base)
+        assert !big.complete
+        assert std.text.contains(big.reason, "above the")
+        assert std.text.contains(big.text, "TOO LARGE")
+    }
+}
+
+test "guards R2-4: main_tree_clean detects untracked and modified files; rollback restores and verifies HEAD" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-dirty")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        guard_init_repo(repo.clone())?
+        let (c0, _) = main_tree_clean(repo.clone())
+        assert c0
+        let before = sh_out(repo.clone(), "git rev-parse HEAD")?
+        let _ = sh(repo.clone(), "echo user-edit > user.txt")?
+        let (c1, detail) = main_tree_clean(repo.clone())
+        assert !c1 && std.text.contains(detail, "user.txt")
+        let _ = sh(repo.clone(), "rm user.txt && echo mod >> base.txt")?
+        let (c2, _) = main_tree_clean(repo.clone())
+        assert !c2
+        let _ = sh(repo.clone(), "git checkout -q -- base.txt && git checkout -q -b factory/X && echo f > f.txt && git add -A && git commit -qm f && git checkout -q main && git merge -q --no-ff factory/X -m m")?
+        assert sh_out(repo.clone(), "git rev-parse HEAD")? != before
+        let note = rollback_main(repo.clone(), before.clone())
+        assert std.text.contains(note, "HEAD verified")
+        assert sh_out(repo.clone(), "git rev-parse HEAD")? == before
+        let bad = rollback_main(repo.clone(), "")
+        assert std.text.contains(bad, "WARNING")
+    }
+}
+
+test "guards R2-1/R2-2: build loop resolves empty test_cmd, fails closed without tests, refuses repo switch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-loop")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        guard_init_repo(repo.clone())?
+        let other = tmp.join("other")?
+        guard_init_repo(other.clone())?
+        provide { sql.sqlite.Memory } {
+            ledger_init()?
+            let fcfg = default_factory_config()
+
+            // R2-2: pinned repo differs from requested repo -> refused
+            seed_build_story("G-REPO", repo.clone(), "true")?
+            let switched = try {
+                let _ = run_story_build_loop("G-REPO", other.clone(), "true", fcfg.clone(), "true", "true")?
+                false
+            } catch {
+                FactoryError { .. } => true,
+                std.sys.IoError { .. } => false,
+                sql.Error.Internal => false,
+                sql.Error.Busy => false,
+                sql.Error.Connection => false,
+                sql.Error.Constraint => false,
+                sql.Error.Decode => false,
+                sql.Error.ForeignKeyViolation => false,
+                sql.Error.MigrationMismatch { .. } => false,
+                sql.Error.NotFound => false,
+                sql.Error.Syntax { .. } => false,
+                sql.Error.Timeout => false,
+                sql.Error.Transaction => false,
+                sql.Error.UniqueViolation => false,
+                sql.Error.Usage => false,
+            }
+            assert switched
+            let assert .Some(m) = ledger_get_story_meta("G-REPO")?
+            assert m.repo_path == repo
+
+            // R2-1: empty stored test_cmd on a repo without detectable tests -> detected failing command, never Done
+            let bare = tmp.join("bare")?
+            guard_init_repo(bare.clone())?
+            seed_build_story("G-EMPTY", bare.clone(), "")?
+            let out = run_story_build_loop("G-EMPTY", bare.clone(), "", fcfg.clone(), "echo change >> base.txt", "true")?
+            assert !out.ok && !out.merged
+            assert out.final_stage != "Done"
+            let assert .Some(m2) = ledger_get_story_meta("G-EMPTY")?
+            assert std.text.contains(m2.test_cmd, "no test command detected")
+            let gates = ledger_gate_results("G-EMPTY")?
+            for g in gates {
+                assert !(g.gate == "TEST_GATE" && g.passed != 0)
+            }
+
+            // R2-1: empty stored test_cmd on a node repo -> auto-detected npm test, real pass, merged
+            let node = tmp.join("node")?
+            guard_init_repo(node.clone())?
+            let _ = sh(node.clone(), "printf '{\"name\":\"n\",\"scripts\":{\"test\":\"grep -q feature base.txt\"}}' > package.json && git add -A && git commit -qm pkg")?
+            seed_build_story("G-NODE", node.clone(), "")?
+            let out2 = run_story_build_loop("G-NODE", node.clone(), "", fcfg, "echo feature >> base.txt", "true")?
+            let assert .Some(m3) = ledger_get_story_meta("G-NODE")?
+            assert m3.test_cmd == "npm test"
+            assert out2.ok && out2.merged && out2.final_stage == "Done"
+            assert ledger_has_computed_merged_pass("G-NODE")?
+            let tasks = ledger_tasks()?
+            for t in tasks {
+                if t.id == "G-NODE" { assert t.phase == "Done" && t.worktree_locked == 0 }
+            }
+        }
+    }
+}
+
+test "guards R2-4: build loop refuses to merge into a dirty main tree and preserves uncommitted edits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-dirtymerge")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        guard_init_repo(repo.clone())?
+        let before = sh_out(repo.clone(), "git rev-parse HEAD")?
+        let _ = sh(repo.clone(), "echo user-wip > wip.txt")?
+        provide { sql.sqlite.Memory } {
+            ledger_init()?
+            seed_build_story("G-DIRTY", repo.clone(), "grep -q feature base.txt")?
+            let out = run_story_build_loop("G-DIRTY", repo.clone(), "grep -q feature base.txt", default_factory_config(), "echo feature >> base.txt", "true")?
+            assert !out.merged
+            assert std.text.contains(out.summary, "refused build")
+            assert out.final_stage == "Build" && std.text.contains(out.summary, "refused build")
+            assert sh_out(repo.clone(), "git rev-parse HEAD")? == before
+            assert sh_out(repo.clone(), "cat wip.txt")? == "user-wip"
+        }
+    }
+}
+
+test "ledger migration: adds max_review_rejections to pre-existing stories tables" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE stories (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, pack_id TEXT NOT NULL,
+            stage TEXT NOT NULL, resume_stage TEXT NOT NULL, plan_mode TEXT NOT NULL,
+            g0_passed INTEGER NOT NULL, g1_passed INTEGER NOT NULL, g2_passed INTEGER NOT NULL,
+            plan_approved INTEGER NOT NULL, approved_by_agent INTEGER NOT NULL, build_done INTEGER NOT NULL,
+            verify_failures INTEGER NOT NULL, review_rejections INTEGER NOT NULL, max_failures INTEGER NOT NULL,
+            decision_flagged INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+        );
+        INSERT INTO stories VALUES('OLD-1','t','d','default-sdlc','Blocked','Discovery','auto',0,0,0,0,0,0,3,0,3,0,1,1);")?
+        ledger_init()?
+        ledger_init()?
+        let assert .Some(row) = ledger_get_story("OLD-1")?
+        assert row.stage == "Blocked" && row.max_review_rejections == 3
+    }
+}
+
+test "guards R3-1: factory-owned ledger files do not make main dirty; default-db run can merge" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-owndb")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        guard_init_repo(repo.clone())?
+        let _ = sh(repo.clone(), "echo x > .blood-factory.db && echo x > .blood-factory.db-wal && mkdir -p .factory-worktrees")?
+        let (clean, _) = main_tree_clean(repo.clone())
+        assert clean
+        provide { sql.sqlite.Memory } {
+            ledger_init()?
+            seed_build_story("G-OWNDB", repo.clone(), "grep -q feature base.txt")?
+            let out = run_story_build_loop("G-OWNDB", repo.clone(), "grep -q feature base.txt", default_factory_config(), "echo feature >> base.txt", "true")?
+            assert out.ok && out.merged && out.final_stage == "Done"
+        }
+    }
+}
+
+test "guards R3-2: empty change set is rejected; branch switch in worktree still merges reviewed tree" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-branch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        guard_init_repo(repo.clone())?
+        let base = sh_out(repo.clone(), "git rev-parse HEAD")?
+        let empty = collect_worktree_diff(repo.clone(), base.clone())
+        assert !empty.complete && std.text.contains(empty.reason, "no changes")
+
+        provide { sql.sqlite.Memory } {
+            ledger_init()?
+            // empty coder -> never Done
+            seed_build_story("G-EMPTYDIFF", repo.clone(), "true")?
+            let out0 = run_story_build_loop("G-EMPTYDIFF", repo.clone(), "grep -c base base.txt", default_factory_config(), "true", "true")?
+            assert !out0.merged && out0.final_stage != "Done"
+            assert sh_out(repo.clone(), "git rev-parse HEAD")? == base
+
+            // coder switches to another branch and commits there
+            seed_build_story("G-SWITCHBR", repo.clone(), "grep -q feature base.txt")?
+            let out = run_story_build_loop("G-SWITCHBR", repo.clone(), "grep -q feature base.txt", default_factory_config(), "git checkout -q -b coder-side && echo feature >> base.txt && git commit -qam side", "true")?
+            assert out.ok && out.merged && out.final_stage == "Done"
+            assert sh_out(repo.clone(), "grep -c feature base.txt")? == "1"
+            assert sh_out(repo.clone(), "git rev-parse HEAD")? != base
+        }
+    }
+}

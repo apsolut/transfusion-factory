@@ -1,0 +1,358 @@
+/// Model checking, liveness, conformance, mutation gates, and methodology pack tests for the SDLC state machine.
+namespace blood_factory
+
+impl verify.Model<StoryState, SdlcAction> for SdlcModel {
+    fn init(m: Self, mut out: Vec<StoryState>) {
+        out.push(StoryState.initial(m.plan_mode.clone(), m.max_failures, m.max_review_rejections ?? m.max_failures))
+    }
+
+    fn actions(_m: Self, _s: StoryState, mut out: Vec<SdlcAction>) {
+        for a in all_sdlc_actions() { out.push(a.clone()) }
+    }
+
+    fn step(m: Self, s: StoryState, a: SdlcAction) -> Option<StoryState> {
+        sdlc_spec_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: StoryState, mut broken: Vec<verify.FailureId>) {
+        let names: Vec<str> = []
+        sdlc_invariants(s, mut names)
+        for n in names {
+            broken.push(verify.FailureId.invariant("sdlc", verify.FailureKind.Custom(n.clone())))
+        }
+    }
+}
+
+impl verify.Named<SdlcAction> for SdlcModel {
+    fn action_name(_m: Self, a: SdlcAction) -> str {
+        SdlcEvent.name(a.event())
+    }
+}
+
+impl verify.Temporal<StoryState, SdlcAction, SdlcPred, SdlcLaw> for SdlcModel {
+    fn holds(_m: Self, p: SdlcPred, s: StoryState) -> bool {
+        match p { .Stopped => s.stage.is_stopped() }
+    }
+
+    fn law(_m: Self, _a: SdlcAction) -> Option<SdlcLaw> {
+        .Some(.Progress)
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<SdlcPred>>, mut fair: Vec<verify.Fairness<SdlcLaw>>) {
+        props.push(.Eventually { pred: .Stopped })
+        fair.push(.Weak { law: .Progress })
+    }
+}
+
+priv struct SdlcSut {
+    priv plan_mode: PlanGateMode,
+    priv max_failures: u64,
+    priv max_review_rejections: Option<u64>,
+    priv bug: SdlcBug,
+    priv state: StoryState,
+}
+
+impl verify.Sut<StoryState, SdlcAction> for SdlcSut {
+    fn reset(mut sut: Self) {
+        sut.state = StoryState.initial(sut.plan_mode.clone(), sut.max_failures, sut.max_review_rejections ?? sut.max_failures)
+    }
+
+    fn observe(sut: Self) -> StoryState {
+        sut.state.clone()
+    }
+
+    fn apply(mut sut: Self, a: SdlcAction) fails { verify.Refused } {
+        match sdlc_step(sut.state.clone(), a.event()) {
+            .Accepted(next) => { sut.state = next }
+            .Refused(_) => {
+                if sut.bug == .RefusalMutatesState {
+                    // Planted bug: mutates state even when refusing!
+                    sut.state = StoryState { decision_flagged: true, ..sut.state.clone() }
+                }
+                fail verify.Refused {}
+            }
+        }
+    }
+}
+
+priv fn count_sdlc_enabled(m: SdlcModel, s: StoryState) -> u64 {
+    let n: u64 = 0
+    for a in all_sdlc_actions() {
+        if sdlc_spec_step(m.clone(), s.clone(), a) is .Some(_) { n += 1 }
+    }
+    n
+}
+
+test "sdlc verify: exhaustive safety, gate ordering, failure bounds, and refusal immutability" {
+    let modes: Vec<PlanGateMode> = [.Human, .Auto]
+    for mode in modes {
+        let m = SdlcModel { plan_mode: mode.clone(), max_failures: 3, max_review_rejections: .None, bug: .None }
+        let sp = verify.spec<SdlcModel, StoryState, SdlcAction>(m.clone())
+        let ex = sp.try_explore(.{ name: "sdlc_lifecycle", deadlock: false })
+        ex.verdict.assert_proved()
+        let states = ex.space.states_len()
+        let edges = ex.space.generated_edges()
+        assert ex.space.is_exhausted()
+
+        let done: u64 = 0
+        let blocked: u64 = 0
+        let failed: u64 = 0
+        let removed: u64 = 0
+        let refusals_checked: u64 = 0
+
+        for i in 0u64..states {
+            let s = ex.space.get_cloned(i) ?? StoryState.initial(mode.clone(), 3, 3)
+            let enabled = count_sdlc_enabled(m.clone(), s.clone())
+            if s.stage.is_terminal() {
+                assert enabled == 0
+            } else {
+                assert enabled > 0
+            }
+            if s.stage == .Build || s.stage == .Done {
+                assert s.g0_passed && s.g1_passed && s.g2_passed && s.plan_approved
+            }
+            if s.stage == .Done {
+                assert s.build_done
+                done += 1
+            }
+            if s.stage == .Blocked {
+                assert s.verify_failures == 3 || s.review_rejections == 3 || (s.verify_failures + s.review_rejections) == 3
+                blocked += 1
+            }
+            if s.stage == .Failed { failed += 1 }
+            if s.stage == .Removed { removed += 1 }
+            assert s.verify_failures <= 3 && s.review_rejections <= 3
+
+            // (d) Refusals never mutate state and always carry reason + next_allowed.
+            for a in all_sdlc_actions() {
+                let before = s.clone()
+                match sdlc_step(s.clone(), a.event()) {
+                    .Accepted(_) => ()
+                    .Refused(r) => {
+                        assert r.reason.len() > 0
+                        assert r.next_allowed.len() > 0
+                        assert s == before
+                        refusals_checked += 1
+                    }
+                }
+            }
+        }
+        assert done > 0 && blocked > 0 && failed > 0 && removed > 0
+        assert refusals_checked > 0
+        let _ = dbg("sdlc_lifecycle mode=${mode.name()}: ${states} states, ${edges} edges, Done=${done} Blocked=${blocked} Failed=${failed} Removed=${removed}, refusals_checked=${refusals_checked}, verdict=Proved")
+    }
+}
+
+test "sdlc verify: liveness - every story eventually reaches Done, Blocked, Failed, or Removed" {
+    let modes: Vec<PlanGateMode> = [.Human, .Auto]
+    for mode in modes {
+        let m = SdlcModel { plan_mode: mode.clone(), max_failures: 3, max_review_rejections: .None, bug: .None }
+        let sp = verify.spec<SdlcModel, StoryState, SdlcAction>(m)
+        let ex = sp.try_explore(.{ name: "sdlc_liveness", deadlock: false })
+        ex.verdict.assert_proved()
+        let p = sp.try_liveness(ex.space, .{ name: "sdlc_liveness" })
+        p.assert_proved()
+        let _ = dbg("sdlc_liveness mode=${mode.name()}: Eventually(Done|Blocked|Failed|Removed) under weak fairness = Proved")
+    }
+}
+
+test "sdlc verify: conformance - real sdlc_step matches spec on every reachable edge and refusal" {
+    let modes: Vec<PlanGateMode> = [.Human, .Auto]
+    for mode in modes {
+        let m = SdlcModel { plan_mode: mode.clone(), max_failures: 3, max_review_rejections: .None, bug: .None }
+        let sp = verify.spec<SdlcModel, StoryState, SdlcAction>(m)
+        let space = sp.explore(.{ name: "sdlc_conform", deadlock: false })
+        let sut = SdlcSut {
+            plan_mode: mode.clone(),
+            max_failures: 3,
+            max_review_rejections: .None,
+            bug: .None,
+            state: StoryState.initial(mode.clone(), 3, 3),
+        }
+        sp.conform(space, mut sut, .{ name: "sdlc_engine_conform" })
+        let _ = dbg("sdlc_conform mode=${mode.name()}: verdict=Proved")
+    }
+}
+
+test "sdlc verify: fail-first mutation gates catch all 4 planted bugs" {
+    let skip_reuse = verify.spec<SdlcModel, StoryState, SdlcAction>(
+        SdlcModel { plan_mode: .Human, max_failures: 3, max_review_rejections: .None, bug: .SkipReuseAudit }
+    ).try_explore(.{ name: "sdlc_mutant_skip_reuse", deadlock: false }).verdict
+
+    let auto_approve = verify.spec<SdlcModel, StoryState, SdlcAction>(
+        SdlcModel { plan_mode: .Human, max_failures: 3, max_review_rejections: .None, bug: .AutoApproveInHumanMode }
+    ).try_explore(.{ name: "sdlc_mutant_auto_approve", deadlock: false }).verdict
+
+    let unbounded_review = verify.spec<SdlcModel, StoryState, SdlcAction>(
+        SdlcModel { plan_mode: .Human, max_failures: 3, max_review_rejections: .None, bug: .UnboundedReviewRounds }
+    ).try_explore(.{ name: "sdlc_mutant_unbounded_review", deadlock: false }).verdict
+
+    let sp4 = verify.spec<SdlcModel, StoryState, SdlcAction>(
+        SdlcModel { plan_mode: .Human, max_failures: 3, max_review_rejections: .None, bug: .None }
+    )
+    let space4 = sp4.explore(.{ name: "sdlc_mutant_refusal_space", deadlock: false })
+    let sut4 = SdlcSut {
+        plan_mode: .Human,
+        max_failures: 3,
+        max_review_rejections: .None,
+        bug: .RefusalMutatesState,
+        state: StoryState.initial(.Human, 3, 3),
+    }
+    let refusal_mutates = sp4.try_conform(space4, mut sut4, .{ name: "sdlc_mutant_refusal_mutates" })
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("skip_reuse_audit", skip_reuse, .{}),
+        verify.breaks("auto_approve_in_human_mode", auto_approve, .{}),
+        verify.breaks("unbounded_review_rounds", unbounded_review, .{}),
+        verify.breaks("refusal_mutates_state", refusal_mutates, .{}),
+    ]
+    for c in checks { let _ = dbg(c.render()) }
+    verify.assert_all_break(checks)
+}
+
+test "sdlc pack: loads packs/default.toml and enforces required checklists and gate payloads" {
+    provide { std.sys.Host } {
+        let pack = load_pack_from_file("/workspace/blood-factory/packs/default.toml")?
+        assert pack.id == "default-sdlc"
+        assert pack.plan_gate_mode == .Human
+        assert pack.max_verify_failures == 3
+        assert pack.max_review_rejections == 3
+        assert pack.discovery.items.len() == 3
+        assert pack.reuse_audit.items.len() == 2
+        assert pack.architecture.items.len() == 3
+
+        let s = StoryState.initial(pack.plan_gate_mode.clone(), pack.max_verify_failures, pack.max_review_rejections)
+        let assert .Accepted(s) = sdlc_step(s, .StartDiscovery)
+
+        // Missing required checklist item -> refused (missing check never counts as pass)
+        let bad_g0 = DiscoveryInput {
+            acceptance_criteria: ["User can export CSV"],
+            open_blocking_questions: [],
+            checklist: [ChecklistAnswer { id: "ac_testable", answer: "yes" }],
+            evidence: .SelfReported,
+        }
+        assert apply_discovery(s.clone(), bad_g0, pack.clone()) is .Refused(_)
+
+        // Open blocking question -> refused
+        let blocked_g0 = DiscoveryInput {
+            acceptance_criteria: ["User can export CSV"],
+            open_blocking_questions: ["Which delimiter?"],
+            checklist: [
+                ChecklistAnswer { id: "ac_testable", answer: "verified by unit test" },
+                ChecklistAnswer { id: "scope_boundaries", answer: "no Excel formatting" },
+            ],
+            evidence: .SelfReported,
+        }
+        assert apply_discovery(s.clone(), blocked_g0, pack.clone()) is .Refused(_)
+
+        // Valid G0 -> ReuseAudit
+        let ok_g0 = DiscoveryInput {
+            acceptance_criteria: ["User can export CSV"],
+            open_blocking_questions: [],
+            checklist: [
+                ChecklistAnswer { id: "ac_testable", answer: "verified by unit test" },
+                ChecklistAnswer { id: "scope_boundaries", answer: "no Excel formatting" },
+            ],
+            evidence: .SelfReported,
+        }
+        let assert .Accepted(s) = apply_discovery(s, ok_g0, pack.clone())
+        assert s.stage == .ReuseAudit && s.g0_passed
+
+        // G1 Reuse without evidence path -> refused
+        let bad_g1 = ReuseAuditInput {
+            verdict: .Reuse,
+            evidence_paths: [],
+            justification: "",
+            checklist: [
+                ChecklistAnswer { id: "repo_searched", answer: "checked src/" },
+                ChecklistAnswer { id: "verdict_backed", answer: "none" },
+            ],
+            evidence: .Computed,
+        }
+        assert apply_reuse_audit(s.clone(), bad_g1, pack.clone()) is .Refused(_)
+
+        // Valid G1 -> Architecture
+        let ok_g1 = ReuseAuditInput {
+            verdict: .Extend,
+            evidence_paths: ["src/ledger.blood"],
+            justification: "",
+            checklist: [
+                ChecklistAnswer { id: "repo_searched", answer: "checked src/" },
+                ChecklistAnswer { id: "verdict_backed", answer: "src/ledger.blood" },
+            ],
+            evidence: .Computed,
+        }
+        let assert .Accepted(s) = apply_reuse_audit(s, ok_g1, pack.clone())
+        assert s.stage == .Architecture && s.g1_passed
+
+        // Valid G2 -> PlanGate
+        let ok_g2 = ArchitectureInput {
+            chosen_option: "Extend SQLite ledger",
+            alternatives: ["Separate JSON file store"],
+            tasks: ["Add stories table", "Add unit tests"],
+            checklist: [
+                ChecklistAnswer { id: "alternatives_compared", answer: "SQLite vs JSON" },
+                ChecklistAnswer { id: "tests_named", answer: "sdlc_tests.blood" },
+                ChecklistAnswer { id: "rollback_considered", answer: "drop new tables" },
+            ],
+            evidence: .SelfReported,
+        }
+        let assert .Accepted(s) = apply_architecture(s, ok_g2, pack)
+        assert s.stage == .PlanGate && s.g2_passed
+
+        // Agent cannot approve in Human mode; Human can
+        assert sdlc_step(s.clone(), .ApprovePlan(.Agent)) is .Refused(_)
+        let assert .Accepted(s) = sdlc_step(s, .ApprovePlan(.Human))
+        assert s.stage == .Build && s.plan_approved
+
+        // 3 verify failures -> Blocked; Agent cannot unblock; Human unblocks back to Build
+        let assert .Accepted(s) = sdlc_step(s, .VerifyFail)
+        let assert .Accepted(s) = sdlc_step(s, .VerifyFail)
+        assert s.stage == .Build && s.verify_failures == 2
+        let assert .Accepted(s) = sdlc_step(s, .VerifyFail)
+        assert s.stage == .Blocked && s.verify_failures == 3
+        assert sdlc_step(s.clone(), .Unblock(.Agent)) is .Refused(_)
+        let assert .Accepted(s) = sdlc_step(s, .Unblock(.Human))
+        assert s.stage == .Build && s.verify_failures == 0
+    }
+}
+
+test "sdlc verify: asymmetric failure limits (max_verify_failures=3, max_review_rejections=2) safety, liveness, conformance" {
+    let modes: Vec<PlanGateMode> = [.Human, .Auto]
+    for mode in modes {
+        let m = SdlcModel { plan_mode: mode.clone(), max_failures: 3, max_review_rejections: .Some(2), bug: .None }
+        let sp = verify.spec<SdlcModel, StoryState, SdlcAction>(m.clone())
+        let ex = sp.try_explore(.{ name: "sdlc_asymmetric", deadlock: false })
+        ex.verdict.assert_proved()
+        assert ex.space.is_exhausted()
+        let states = ex.space.states_len()
+        let blocked: u64 = 0
+        let saw_two_reviews_blocked = false
+        for i in 0u64..states {
+            let s = ex.space.get_cloned(i) ?? StoryState.initial(mode.clone(), 3, 2)
+            assert s.max_verify_failures == 3 && s.max_review_rejections == 2
+            assert s.verify_failures <= 3 && s.review_rejections <= 2
+            assert s.verify_failures + s.review_rejections <= 3
+            if s.stage == .Blocked {
+                blocked += 1
+                if s.review_rejections == 2 { saw_two_reviews_blocked = true }
+            }
+        }
+        assert blocked > 0 && saw_two_reviews_blocked
+        let p = sp.try_liveness(ex.space, .{ name: "sdlc_asymmetric_liveness" })
+        p.assert_proved()
+
+        let m2 = SdlcModel { plan_mode: mode.clone(), max_failures: 2, max_review_rejections: .Some(4), bug: .None }
+        let sp2 = verify.spec<SdlcModel, StoryState, SdlcAction>(m2)
+        let space2 = sp2.explore(.{ name: "sdlc_asymmetric_conform", deadlock: false })
+        let sut = SdlcSut {
+            plan_mode: mode.clone(),
+            max_failures: 2,
+            max_review_rejections: .Some(4),
+            bug: .None,
+            state: StoryState.initial(mode.clone(), 2, 4),
+        }
+        sp2.conform(space2, mut sut, .{ name: "sdlc_asymmetric_conform" })
+        let _ = dbg("sdlc_asymmetric mode=${mode.name()}: (3,2) ${states} states safety+liveness Proved; (2,4) conformance Proved")
+    }
+}

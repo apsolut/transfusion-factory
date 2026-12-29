@@ -1,0 +1,105 @@
+/// Deterministic runner tests: real git worktrees and child processes, in-memory SQLite via `provide`.
+namespace blood_factory
+
+test "runner: 3-task demo batch on real git worktrees with in-memory SQLite ledger" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-test")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("run")?
+        provide { sql.sqlite.Memory } {
+            let reports = run_demo(root, 2)?
+            assert reports.len() == 3
+            assert reports[0].id == "task-a-pass" && reports[0].state.phase is .Done && reports[0].attempts == 1
+            assert reports[1].id == "task-b-retry" && reports[1].state.phase is .Done && reports[1].attempts == 2
+            assert reports[1].state.retries == 1
+            assert reports[2].id == "task-c-exhaust" && reports[2].state.phase is .Failed && reports[2].attempts == 3
+            assert reports[2].state.retries == 2
+            for r in reports {
+                assert r.worktree_removed
+                assert !r.state.worktree_locked
+                assert !std.sys.Fs.exists(r.worktree_path)?
+                if r.state.phase is .Done { assert r.state.gate_passed && r.state.review_approved }
+            }
+
+            let tasks = ledger_tasks()?
+            assert tasks.len() == 3
+            assert tasks[0].phase == "Done" && tasks[0].gate_passed == 1 && tasks[0].review_approved == 1
+            assert tasks[2].phase == "Failed" && tasks[2].gate_passed == 0 && tasks[2].worktree_locked == 0
+
+            // Replay every persisted transition through the engine: the ledger must be a legal trace.
+            let transitions = ledger_transitions()?
+            assert transitions.len() == 5 + 7 + 8
+            let outputs = ledger_outputs()?
+            let gates_failed: u64 = 0
+            for o in outputs {
+                if o.kind == "gate" && o.exit_code != 0 { gates_failed += 1 }
+            }
+            assert gates_failed == 4
+            let _ = dbg("runner demo: ${transitions.len()} transitions, ${outputs.len()} captured outputs, ${gates_failed} gate failures persisted (in-memory SQLite)")
+        }
+    }
+}
+
+test "runner: persisted ledger trace conforms to engine_step for every task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-trace")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("run")?
+        provide { sql.sqlite.Memory } {
+            let _ = run_demo(root, 2)?
+            for id in ["task-a-pass", "task-b-retry", "task-c-exhaust"] {
+                let rows = sql"SELECT seq, task_id, from_phase, event, to_phase, retries, at_ms FROM transitions WHERE task_id = ${id} ORDER BY seq".query_as<TransitionRow>()?
+                let s = TaskState.initial(2)
+                for row in rows {
+                    assert s.phase.name() == row.from_phase
+                    let e = event_of_name(row.event)
+                    if engine_step(s, e) is .Some(next) {
+                        assert next.phase.name() == row.to_phase
+                        assert next.retries.to_i64() == row.retries
+                        s = next
+                    } else {
+                        assert false
+                    }
+                }
+                assert s.phase.is_terminal()
+            }
+        }
+    }
+}
+
+pub fn event_of_name(n: str) -> Event {
+    if n == "Start" { return .Start }
+    if n == "WorktreeReady" { return .WorktreeReady }
+    if n == "Coded" { return .Coded }
+    if n == "GateOk" { return .GateOk }
+    if n == "GateFail" { return .GateFail }
+    if n == "ReviewOk" { return .ReviewOk }
+    .ReviewReject
+}
+
+test "runner: review rejection retries, then approval; ledger records review output" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-review")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("run")?
+        prepare_root(root)?
+        provide { sql.sqlite.Memory } {
+            ledger_init()?
+            let job = Job {
+                id: "task-r-review",
+                worker: "echo ok > result.txt",
+                gate: "grep -q ok result.txt",
+                review: "if [ \"$$(cat .factory_attempt)\" = 1 ]; then echo 'review: rejected, naming unclear' >&2; exit 1; else echo 'review: approved'; fi",
+            }
+            let cfg = RunConfig { root: root.clone(), repo: "${root}/repo", max_retries: 1, timeout_ns: 60_000_000_000 }
+            let jobs: Vec<Job> = [job]
+            let reps = run_jobs(jobs, cfg)?
+            assert reps[0].state.phase is .Done && reps[0].attempts == 2 && reps[0].state.retries == 1
+            let rejects: u64 = 0
+            for t in ledger_transitions()? {
+                if t.event == "ReviewReject" { rejects += 1 }
+            }
+            assert rejects == 1
+        }
+    }
+}

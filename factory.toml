@@ -1,0 +1,32 @@
+# Blood Factory agent role configuration.
+# Each role spawns an external CLI headlessly via std.sys.Process (no Blood TLS/crypto).
+# Reviewer defaults to agy (Gemini) while coder defaults to claude (Anthropic) for true adversarial diversity.
+# Failure limits and plan-gate policy live in the methodology pack (packs/default.toml).
+
+[defaults]
+timeout_sec = 300
+
+[roles.discovery]
+cli = "claude"
+args = ["--permission-mode", "plan", "-p"]
+timeout_sec = 180
+
+[roles.reuse_audit]
+cli = "claude"
+args = ["--permission-mode", "plan", "-p"]
+timeout_sec = 180
+
+[roles.architect]
+cli = "claude"
+args = ["--permission-mode", "plan", "-p"]
+timeout_sec = 180
+
+[roles.coder]
+cli = "claude"
+args = ["--dangerously-skip-permissions", "-p"]
+timeout_sec = 300
+
+[roles.reviewer]
+cli = "agy"
+args = ["--mode", "plan", "-p"]
+timeout_sec = 240

@@ -1,0 +1,1 @@
+I am beginning by surveying the layout of `/workspace/blood-factory` and `/workspace/factory-trials`, along with reading [README.md](file:///workspace/blood-factory/README.md) and [package.blood](file:///workspace/blood-factory/package.blood), to map the architecture and prepare the adversarial audit plan.

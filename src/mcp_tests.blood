@@ -1,0 +1,161 @@
+/// Deterministic in-memory tests for the stdio MCP server and SQLite SDLC ledger.
+namespace blood_factory
+
+test "mcp: full SDLC workflow, early approval refusal, and append-only decision flagging" {
+    provide { std.sys.Host, sql.sqlite.Memory } { provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
+        )
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"factory_pack_get","arguments":{}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"factory_story_create","arguments":{"id":"S-1","title":"Add CSV export","repo_path":"/workspace/blood-factory"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // Early plan approval must be refused with reason + next_allowed, without mutating story
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"factory_plan_approve","arguments":{"story_id":"S-1","actor":"human"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // G0 Discovery
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"factory_discovery_submit","arguments":{"story_id":"S-1","acceptance_criteria":["Exports valid RFC 4180 CSV"],"open_blocking_questions":[],"checklist":[{"id":"ac_testable","answer":"unit test"},{"id":"scope_boundaries","answer":"CSV only"}],"evidence":"self_reported"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // G1 Reuse Audit
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"factory_reuse_audit_submit","arguments":{"story_id":"S-1","verdict":"extend","evidence_paths":["src/ledger.blood"],"checklist":[{"id":"repo_searched","answer":"searched src/"},{"id":"verdict_backed","answer":"extends ledger.blood"}],"evidence":"computed"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // G2 Architecture
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"factory_architecture_submit","arguments":{"story_id":"S-1","chosen_option":"Stream rows from SQLite","alternatives":["Load all rows in RAM"],"tasks":["Add CSV formatter","Add tests"],"checklist":[{"id":"alternatives_compared","answer":"stream vs buffer"},{"id":"tests_named","answer":"mcp_tests.blood"},{"id":"rollback_considered","answer":"CLI flag default off"}],"evidence":"self_reported"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // Agent approval refused in Human mode
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"factory_plan_approve","arguments":{"story_id":"S-1","actor":"agent"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // Human approval succeeds -> Build
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"factory_plan_approve","arguments":{"story_id":"S-1","actor":"human","note":"LGTM","evidence":"self_reported"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // Append decision D-1 and then supersede with D-2 -> flags S-1
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"factory_decision_add","arguments":{"title":"CSV delimiter","choice":"comma","fallback":"feature flag off","affected_story_ids":["S-1"]}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"factory_decision_add","arguments":{"title":"CSV delimiter","choice":"semicolon for EU locale","fallback":"feature flag off","supersedes":"D-1"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // Check status
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"factory_story_status","arguments":{"story_id":"S-1"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+
+        serve_mcp_with_options(default_pack(), McpServerOptions { allow_mcp_human: true, ..default_mcp_options() })?
+
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = out.lines()
+        assert lines.len() == 13
+        for line in lines {
+            assert jsonrpc.parse_response(line)?.is_ok()
+        }
+        // Verify SQLite state directly
+        let assert .Some(row) = ledger_get_story("S-1")?
+        assert row.stage == "Build"
+        assert row.g0_passed == 1 && row.g1_passed == 1 && row.g2_passed == 1 && row.plan_approved == 1
+        assert row.decision_flagged == 1
+        let gates = ledger_gate_results("S-1")?
+        assert gates.len() == 4
+        assert gates[1].evidence_kind == "self_reported"
+        let decs = ledger_decisions()?
+        assert decs.len() == 2
+        assert decs[0].decision_id == "D-1" && decs[1].decision_id == "D-2" && decs[1].supersedes == "D-1"
+        let refs = ledger_refusals("S-1")?
+        assert refs.len() == 2
+    } }
+}
+
+
+test "mcp: review refusal without computed test pass, 3 rejections -> Blocked -> human-only unblock, and run_status" {
+    provide { std.sys.Host, sql.sqlite.Memory } { provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // Create story in auto mode and advance G0 -> G1 -> G2 -> PlanGate -> Build
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"factory_story_create","arguments":{"id":"S-BLK","title":"Test review & unblock","plan_mode":"human","repo_path":"/workspace/blood-factory"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // Refusal: build_start before PlanGate
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"factory_build_start","arguments":{"story_id":"S-BLK","repo_path":"/tmp/nope"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"factory_discovery_submit","arguments":{"story_id":"S-BLK","acceptance_criteria":["AC1"],"checklist":[{"id":"ac_testable","answer":"yes"},{"id":"scope_boundaries","answer":"yes"}]}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"factory_reuse_audit_submit","arguments":{"story_id":"S-BLK","verdict":"build_new","justification":"brand new","checklist":[{"id":"repo_searched","answer":"yes"},{"id":"verdict_backed","answer":"yes"}]}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"factory_architecture_submit","arguments":{"story_id":"S-BLK","chosen_option":"opt1","alternatives":["opt2"],"tasks":["t1"],"checklist":[{"id":"alternatives_compared","answer":"yes"},{"id":"tests_named","answer":"yes"},{"id":"rollback_considered","answer":"yes"}]}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"factory_plan_approve","arguments":{"story_id":"S-BLK","actor":"human"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // Refusal: approve review without a computed TEST_GATE pass in ledger
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"factory_review_submit","arguments":{"story_id":"S-BLK","verdict":"approve","summary":"lgtm"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // 3 rejections -> Blocked
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"factory_review_submit","arguments":{"story_id":"S-BLK","verdict":"reject","summary":"issue 1"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"factory_review_submit","arguments":{"story_id":"S-BLK","verdict":"reject","summary":"issue 2"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"factory_review_submit","arguments":{"story_id":"S-BLK","verdict":"reject","summary":"issue 3"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // Refusal: agent cannot unblock
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"factory_story_unblock","arguments":{"story_id":"S-BLK","actor":"agent"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // Human unblocks -> back to Build
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"factory_story_unblock","arguments":{"story_id":"S-BLK","actor":"human","note":"fixed root cause"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // Query run status & pinned pack
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"factory_run_status","arguments":{"story_id":"S-BLK"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"factory_pack_get","arguments":{"story_id":"S-BLK"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+
+        serve_mcp_with_options(default_pack(), McpServerOptions { allow_mcp_human: true, ..default_mcp_options() })?
+
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(out, "requires PlanGate-approved Build stage")
+        assert std.text.contains(out, "no passing computed MERGED_TEST_GATE exists")
+        assert std.text.contains(out, "only a human can unblock a Blocked story")
+        let assert .Some(row) = ledger_get_story("S-BLK")?
+        assert row.stage == "Build"
+        assert row.review_rejections == 0
+    } }
+}
+
+
+test "mcp hardening: default refuses human actor over MCP, blocks invalid story_id, blocks weakening plan_mode, and blocks after 3 G0 refusals" {
+    provide { std.sys.Host, sql.sqlite.Memory } { provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // B8: shell injection story_id refused
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"factory_story_create","arguments":{"id":"../evil;rm","title":"Bad"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // B1: weakening human pack to auto refused
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"factory_story_create","arguments":{"id":"S-HARD","title":"Hard","plan_mode":"auto"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // Valid create
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"factory_story_create","arguments":{"id":"S-HARD","title":"Hard"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // B5: 3 G0 refusals -> Blocked
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"factory_discovery_submit","arguments":{"story_id":"S-HARD","acceptance_criteria":[],"checklist":[]}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"factory_discovery_submit","arguments":{"story_id":"S-HARD","acceptance_criteria":[],"checklist":[]}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"factory_discovery_submit","arguments":{"story_id":"S-HARD","acceptance_criteria":[],"checklist":[]}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        // B1: default serve_mcp refuses actor='human' unblock over MCP
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"factory_story_unblock","arguments":{"story_id":"S-HARD","actor":"human"}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+
+        serve_mcp(default_pack())?
+
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(out, "invalid story id")
+        assert std.text.contains(out, "cannot weaken server pack plan_gate_mode")
+        assert std.text.contains(out, "human actor is disabled over MCP by default")
+        let assert .Some(row) = ledger_get_story("S-HARD")?
+        assert row.stage == "Blocked"
+        assert row.verify_failures == 3
+    } }
+}

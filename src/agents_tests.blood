@@ -1,0 +1,60 @@
+/// Unit tests for factory.toml role config, fenced JSON extraction, and strict LLM gate payload parsers.
+namespace blood_factory
+
+test "agents: default and TOML role config separate coder (claude) and reviewer (agy)" {
+    let def = default_factory_config()
+    assert def.coder.cli == "claude"
+    assert def.reviewer.cli == "agy"
+
+    let custom = load_factory_config_from_str("
+[defaults]
+timeout_sec = 120
+
+[roles.coder]
+cli = \"claude\"
+args = [\"--dangerously-skip-permissions\", \"-p\"]
+timeout_sec = 250
+
+[roles.reviewer]
+cli = \"agy\"
+args = [\"--mode\", \"plan\", \"-p\"]
+timeout_sec = 180
+")?
+    assert custom.default_timeout_sec == 120
+    assert custom.coder.cli == "claude"
+    assert custom.coder.timeout_sec == 250
+    assert custom.reviewer.cli == "agy"
+    assert custom.reviewer.timeout_sec == 180
+}
+
+test "agents: extract_json_block handles fenced json, prose, and missing json" {
+    let fenced = "Here is the plan:\n```json\n{\"verdict\": \"approve\", \"summary\": \"looks good\", \"issues\": []}\n```\nThanks!"
+    let j1 = extract_json_block(fenced) ?? ""
+    assert std.text.starts_with(j1, "{")
+    let r1 = parse_review_json(fenced)
+    assert r1 is .Ok(_)
+
+    let bare = "Done: {\"verdict\": \"reject\", \"summary\": \"missing tests\", \"issues\": [\"no unit test\"]}"
+    let r2 = parse_review_json(bare)
+    assert r2 is .Ok(_)
+
+    let bad = "I think it looks great, no JSON here."
+    assert extract_json_block(bad) is .None
+    assert parse_review_json(bad) is .Err(_)
+
+    let bad_verdict = "{\"verdict\": \"maybe\", \"summary\": \"unsure\"}"
+    assert parse_review_json(bad_verdict) is .Err(_)
+}
+
+test "agents: strict parsers for G0 discovery, G1 reuse audit, and G2 architecture" {
+    let d_raw = "```json\n{\"acceptance_criteria\": [\"handles unicode\"], \"open_blocking_questions\": [], \"checklist\": [{\"id\": \"ac_testable\", \"answer\": \"unit test\"}, {\"id\": \"scope_boundaries\", \"answer\": \"no CLI changes\"}]}\n```"
+    assert parse_discovery_json(d_raw) is .Ok(_)
+
+    let r_raw = "```json\n{\"verdict\": \"extend\", \"evidence_paths\": [\"src/lib.ts\"], \"justification\": \"extend existing module\", \"checklist\": [{\"id\": \"repo_searched\", \"answer\": \"checked src/\"}, {\"id\": \"verdict_backed\", \"answer\": \"src/lib.ts\"}]}\n```"
+    assert parse_reuse_audit_json(r_raw) is .Ok(_)
+
+    let a_raw = "```json\n{\"chosen_option\": \"extend slugify\", \"alternatives\": [\"rewrite from scratch\"], \"tasks\": [\"add option\", \"add tests\"], \"checklist\": [{\"id\": \"alternatives_compared\", \"answer\": \"compared 2\"}, {\"id\": \"tests_named\", \"answer\": \"node --test\"}, {\"id\": \"rollback_considered\", \"answer\": \"backward compatible\"}]}\n```"
+    assert parse_architecture_json(a_raw) is .Ok(_)
+
+    assert parse_reuse_audit_json("{\"verdict\": \"steal\", \"checklist\": []}") is .Err(_)
+}

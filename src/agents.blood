@@ -1,0 +1,477 @@
+/// Agent CLI adapters (claude / agy), factory.toml loader, strict JSON extraction, and prompts.
+/// Uses std.sys.Process only (zero Blood TLS or crypto; each CLI handles its own network/auth).
+namespace blood_factory
+
+@derive(std.Eq, std.Json)
+pub struct RoleConfig {
+    pub cli: str,
+    pub args: Vec<str>,
+    pub timeout_sec: u64,
+}
+
+@derive(std.Eq, std.Json)
+pub struct FactoryConfig {
+    pub default_timeout_sec: u64,
+    pub discovery: RoleConfig,
+    pub reuse_audit: RoleConfig,
+    pub architect: RoleConfig,
+    pub coder: RoleConfig,
+    pub reviewer: RoleConfig,
+}
+
+pub fn default_factory_config() -> FactoryConfig {
+    FactoryConfig {
+        default_timeout_sec: 300,
+        discovery: RoleConfig {
+            cli: "claude",
+            args: ["--permission-mode", "plan", "-p"],
+            timeout_sec: 180,
+        },
+        reuse_audit: RoleConfig {
+            cli: "claude",
+            args: ["--permission-mode", "plan", "-p"],
+            timeout_sec: 180,
+        },
+        architect: RoleConfig {
+            cli: "claude",
+            args: ["--permission-mode", "plan", "-p"],
+            timeout_sec: 180,
+        },
+        coder: RoleConfig {
+            cli: "claude",
+            args: ["--dangerously-skip-permissions", "-p"],
+            timeout_sec: 300,
+        },
+        reviewer: RoleConfig {
+            cli: "agy",
+            args: ["--mode", "plan", "-p"],
+            timeout_sec: 240,
+        },
+    }
+}
+
+priv fn parse_role(roles_tbl: toml.Value, name: str, fallback: RoleConfig, default_timeout: u64) -> RoleConfig {
+    let t = match roles_tbl.get_table(name) {
+        .Some(tbl) => tbl,
+        .None => return fallback.clone(),
+    }
+    let cli = t.get_str("cli") ?? fallback.cli.clone()
+    let timeout_sec = match t.get_int("timeout_sec") {
+        .Some(v) => if v > 0 { v.to_u64() } else { default_timeout },
+        .None => fallback.timeout_sec,
+    }
+    let args: Vec<str> = match t.get_array("args") {
+        .Some(arr) => {
+            let out: Vec<str> = []
+            for item in arr {
+                match item {
+                    .Str { v } => out.push(v.clone()),
+                    _ => (),
+                }
+            }
+            out
+        }
+        .None => fallback.args.clone(),
+    }
+    RoleConfig { cli, args, timeout_sec }
+}
+
+pub fn load_factory_config_from_str(text: str) -> FactoryConfig fails { PackError } {
+    let doc = match try toml.parse(text) {
+        .Ok(v) => v,
+        .Err(e) => fail PackError { msg: "invalid TOML in factory config at line ${e.line} col ${e.col}: ${e.msg}" },
+    }
+    let def = default_factory_config()
+    let default_timeout = match doc.get_table("defaults") {
+        .Some(d) => match d.get_int("timeout_sec") {
+            .Some(v) => if v > 0 { v.to_u64() } else { def.default_timeout_sec },
+            .None => def.default_timeout_sec,
+        },
+        .None => def.default_timeout_sec,
+    }
+    match doc.get_table("roles") {
+        .Some(rt) => FactoryConfig {
+            default_timeout_sec: default_timeout,
+            discovery: parse_role(rt.clone(), "discovery", def.discovery, default_timeout),
+            reuse_audit: parse_role(rt.clone(), "reuse_audit", def.reuse_audit, default_timeout),
+            architect: parse_role(rt.clone(), "architect", def.architect, default_timeout),
+            coder: parse_role(rt.clone(), "coder", def.coder, default_timeout),
+            reviewer: parse_role(rt, "reviewer", def.reviewer, default_timeout),
+        },
+        .None => FactoryConfig {
+            default_timeout_sec: default_timeout,
+            ..def
+        },
+    }
+}
+
+pub fn resolve_factory_config(path: str) -> FactoryConfig needs { std.sys.Fs } fails { PackError, std.sys.IoError, std.Malformed } {
+    if std.text.trim(path).len() > 0 {
+        if !std.sys.Fs.exists(path)? {
+            fail PackError { msg: "explicit config file not found: ${path}" }
+        }
+        return load_factory_config_from_str(std.sys.Fs.read_text(path)?)?
+    }
+    if std.sys.Fs.exists("factory.toml")? {
+        return load_factory_config_from_str(std.sys.Fs.read_text("factory.toml")?)?
+    }
+    if std.sys.Fs.exists("/workspace/blood-factory/factory.toml")? {
+        return load_factory_config_from_str(std.sys.Fs.read_text("/workspace/blood-factory/factory.toml")?)?
+    }
+    default_factory_config()
+}
+
+@derive(std.Json)
+pub struct AgentRunResult {
+    pub role: str,
+    pub cli: str,
+    pub exit_code: i64,
+    pub stdout: str,
+    pub stderr: str,
+    pub elapsed_ms: u64,
+    pub timed_out: bool,
+}
+
+/// Spawns an external agent CLI headlessly in `cwd`, captures stdout/stderr, and records it in the SQLite ledger.
+pub fn run_agent(role: str, cfg: RoleConfig, cwd: str, prompt: str, ref_id: str, attempt: u64) -> AgentRunResult needs { std.sys.Process, std.sys.Clock, sql.Db } fails { sql.Error } {
+    let args: Vec<str> = []
+    for a in cfg.args {
+        args.push(a.clone())
+    }
+    args.push(strip_nul(prompt))
+    let timeout_ns: u64 = cfg.timeout_sec * 1_000_000_000
+    let t0 = std.sys.Clock.now()
+    let cmd = std.sys.Command {
+        program: cfg.cli.clone(),
+        args,
+        cwd: cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns,
+    }
+    let exit_code: i64 = -1
+    let stdout = ""
+    let stderr = ""
+    let timed_out = false
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        exit_code = exit_code_of(out.status)
+        stdout = out.stdout
+        stderr = out.stderr
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .TimedOut {
+                timed_out = true
+                stderr = "agent timed out after ${cfg.timeout_sec}s (${path})"
+            } else {
+                stderr = "agent io error: ${kind} (${path})"
+            }
+        }
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+    ledger_output(ref_id, attempt, "agent:${role}", exit_code, stdout.clone(), stderr.clone(), elapsed_ms)?
+    AgentRunResult {
+        role: role.clone(),
+        cli: cfg.cli.clone(),
+        exit_code,
+        stdout,
+        stderr,
+        elapsed_ms,
+        timed_out,
+    }
+}
+
+/// Extracts a JSON object from an agent's output: prefers a fenced ```json ... ``` or ``` ... ``` block,
+/// and falls back to the outermost `{ ... }` slice.
+pub fn extract_json_block(text: str) -> Option<str> {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    // 1. Try ```json fence
+    let fence_start: Option<u64> = try {
+        let idx = std.text.find(text, "```json")?
+        .Some(idx + 7)
+    } catch {
+        std.NotFound => .None,
+    }
+    if fence_start is .Some(start) {
+        let end_opt: Option<u64> = try {
+            .Some(std.text.find_from(text, "```", start)?)
+        } catch {
+            std.NotFound => .None,
+        }
+        if end_opt is .Some(end_idx) {
+            if end_idx > start {
+                let s = slice_utf8(bytes.view_of(), start, end_idx)
+                let trimmed = std.text.trim(s)
+                if trimmed.len() > 0 { return .Some(trimmed) }
+            }
+        }
+    }
+    // 2. Try generic ``` fence
+    let g_start: Option<u64> = try {
+        let idx = std.text.find(text, "```")?
+        let nl = std.text.find_from(text, "\n", idx)?
+        .Some(nl + 1)
+    } catch {
+        std.NotFound => .None,
+    }
+    if g_start is .Some(start) {
+        let end_opt: Option<u64> = try {
+            .Some(std.text.find_from(text, "```", start)?)
+        } catch {
+            std.NotFound => .None,
+        }
+        if end_opt is .Some(end_idx) {
+            if end_idx > start {
+                let s = slice_utf8(bytes.view_of(), start, end_idx)
+                let trimmed = std.text.trim(s)
+                if std.text.starts_with(trimmed, "{") { return .Some(trimmed) }
+            }
+        }
+    }
+    // 3. Fallback: outermost { ... }
+    let first_brace: Option<u64> = try {
+        .Some(std.text.find(text, "{")?)
+    } catch {
+        std.NotFound => .None,
+    }
+    let last_brace: Option<u64> = try {
+        .Some(std.text.rfind(text, "}")?)
+    } catch {
+        std.NotFound => .None,
+    }
+    match first_brace {
+        .Some(a) => match last_brace {
+            .Some(b) => {
+                if b > a && b < n {
+                    let s = slice_utf8(bytes.view_of(), a, b + 1)
+                    .Some(std.text.trim(s))
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn slice_utf8(bytes: [u8], start: u64, end_idx: u64) -> str {
+    let buf: Vec<u8> = []
+    let i = start
+    while i < end_idx && i < bytes.len() {
+        buf.push(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+// ============================================================================
+// Strict JSON schemas expected from LLM gate roles
+// ============================================================================
+
+@derive(std.Json)
+pub struct AgentDiscoveryJson {
+    pub acceptance_criteria: Vec<str>,
+    pub open_blocking_questions: Option<Vec<str>> = .None,
+    pub checklist: Vec<ChecklistAnswer>,
+}
+
+@derive(std.Json)
+pub struct AgentReuseAuditJson {
+    pub verdict: str,
+    pub evidence_paths: Option<Vec<str>> = .None,
+    pub justification: Option<str> = .None,
+    pub checklist: Vec<ChecklistAnswer>,
+}
+
+@derive(std.Json)
+pub struct AgentArchitectureJson {
+    pub chosen_option: str,
+    pub alternatives: Vec<str>,
+    pub tasks: Vec<str>,
+    pub checklist: Vec<ChecklistAnswer>,
+}
+
+@derive(std.Json)
+pub struct AgentReviewJson {
+    pub verdict: str,
+    pub summary: str,
+    pub issues: Option<Vec<str>> = .None,
+}
+
+pub fn parse_discovery_json(raw: str) -> Result<DiscoveryInput, str> {
+    let json_str = match extract_json_block(raw) {
+        .Some(s) => s,
+        .None => return .Err("no JSON object found in discovery agent output"),
+    }
+    let parsed: AgentDiscoveryJson = try {
+        std.json.decode<AgentDiscoveryJson>(json_str)?
+    } catch {
+        std.json.Bad => return .Err("invalid JSON schema from discovery agent"),
+    }
+    .Ok(DiscoveryInput {
+        acceptance_criteria: parsed.acceptance_criteria,
+        open_blocking_questions: parsed.open_blocking_questions ?? [],
+        checklist: parsed.checklist,
+        evidence: .SelfReported,
+    })
+}
+
+pub fn parse_reuse_audit_json(raw: str) -> Result<ReuseAuditInput, str> {
+    let json_str = match extract_json_block(raw) {
+        .Some(s) => s,
+        .None => return .Err("no JSON object found in reuse_audit agent output"),
+    }
+    let parsed: AgentReuseAuditJson = try {
+        std.json.decode<AgentReuseAuditJson>(json_str)?
+    } catch {
+        std.json.Bad => return .Err("invalid JSON schema from reuse_audit agent"),
+    }
+    let verdict = match ReuseVerdict.from_str(parsed.verdict.clone()) {
+        .Some(v) => v,
+        .None => return .Err("invalid reuse verdict '${parsed.verdict}'; expected reuse|extend|build_new"),
+    }
+    .Ok(ReuseAuditInput {
+        verdict,
+        evidence_paths: parsed.evidence_paths ?? [],
+        justification: parsed.justification ?? "",
+        checklist: parsed.checklist,
+        evidence: .SelfReported,
+    })
+}
+
+pub fn parse_architecture_json(raw: str) -> Result<ArchitectureInput, str> {
+    let json_str = match extract_json_block(raw) {
+        .Some(s) => s,
+        .None => return .Err("no JSON object found in architect agent output"),
+    }
+    let parsed: AgentArchitectureJson = try {
+        std.json.decode<AgentArchitectureJson>(json_str)?
+    } catch {
+        std.json.Bad => return .Err("invalid JSON schema from architect agent"),
+    }
+    .Ok(ArchitectureInput {
+        chosen_option: parsed.chosen_option,
+        alternatives: parsed.alternatives,
+        tasks: parsed.tasks,
+        checklist: parsed.checklist,
+        evidence: .SelfReported,
+    })
+}
+
+pub fn parse_review_json(raw: str) -> Result<AgentReviewJson, str> {
+    let json_str = match extract_json_block(raw) {
+        .Some(s) => s,
+        .None => return .Err("no JSON object found in reviewer agent output"),
+    }
+    let parsed: AgentReviewJson = try {
+        std.json.decode<AgentReviewJson>(json_str)?
+    } catch {
+        std.json.Bad => return .Err("invalid JSON schema from reviewer agent"),
+    }
+    let v = std.text.trim(parsed.verdict.clone()).lower()
+    if v != "approve" && v != "reject" {
+        return .Err("reviewer verdict must be 'approve' or 'reject', got '${parsed.verdict}'")
+    }
+    .Ok(AgentReviewJson {
+        verdict: v,
+        summary: parsed.summary,
+        issues: parsed.issues,
+    })
+}
+
+// ============================================================================
+// Focused prompts for each SDLC role
+// ============================================================================
+
+priv fn format_checklist_prompt(spec: GateSpec) -> str {
+    let out = ""
+    for item in spec.items {
+        let req = if item.required { "REQUIRED" } else { "optional" }
+        out.push("- id: \"${item.id}\" (${req}): ${item.text}\n")
+    }
+    out
+}
+
+pub fn build_discovery_prompt(request: str, repo_files: str, pack: MethodologyPack, prev_feedback: str) -> str {
+    let cl = format_checklist_prompt(pack.discovery)
+    let p = "You are the G0 Discovery Agent in a strict software factory. Do NOT edit any files.\n"
+    p.push("Feature request: ${request}\n")
+    p.push("Repository files:\n${repo_files}\n")
+    if prev_feedback.len() > 0 {
+        p.push("\nPrevious attempt was refused: ${prev_feedback}\n")
+    }
+    p.push("Required checklist items:\n${cl}\n")
+    p.push("If the request is genuinely ambiguous, underspecified, or missing critical product/security/data decisions that cannot be safely guessed from the repo, put those concrete blocking questions in open_blocking_questions (this will intentionally refuse G0 and block until a human clarifies). Otherwise keep open_blocking_questions empty [].\n")
+    p.push("Respond ONLY with a single fenced ```json block matching this exact schema:\n")
+    p.push("```json\n{\"acceptance_criteria\": [\"...\"], \"open_blocking_questions\": [], \"checklist\": [{\"id\": \"ac_testable\", \"answer\": \"...\"}, {\"id\": \"scope_boundaries\", \"answer\": \"...\"}]}\n```")
+    p
+}
+
+pub fn build_reuse_audit_prompt(request: str, criteria_json: str, repo_files: str, pack: MethodologyPack, prev_feedback: str) -> str {
+    let cl = format_checklist_prompt(pack.reuse_audit)
+    let p = "You are the G1 Reuse Audit Agent in a strict software factory. Inspect the repository files (read-only; do NOT edit files).\n"
+    p.push("Feature request: ${request}\n")
+    p.push("Accepted G0 criteria: ${criteria_json}\n")
+    p.push("Repository files:\n${repo_files}\n")
+    if prev_feedback.len() > 0 {
+        p.push("\nPrevious attempt was refused: ${prev_feedback}\n")
+    }
+    p.push("Required checklist items:\n${cl}\n")
+    p.push("Decide whether to 'reuse', 'extend', or 'build_new'. For 'reuse' or 'extend', evidence_paths MUST list exact existing relative file paths from the repository above. For 'build_new', justification must explain why existing code does not fit.\n")
+    p.push("Respond ONLY with a single fenced ```json block matching this exact schema:\n")
+    p.push("```json\n{\"verdict\": \"extend\", \"evidence_paths\": [\"path/to/file\"], \"justification\": \"...\", \"checklist\": [{\"id\": \"repo_searched\", \"answer\": \"...\"}, {\"id\": \"verdict_backed\", \"answer\": \"...\"}]}\n```")
+    p
+}
+
+pub fn build_architecture_prompt(request: str, criteria_json: str, reuse_json: str, repo_files: str, pack: MethodologyPack, prev_feedback: str) -> str {
+    let cl = format_checklist_prompt(pack.architecture)
+    let p = "You are the G2 Architect Agent in a strict software factory. Do NOT edit files.\n"
+    p.push("Feature request: ${request}\n")
+    p.push("G0 criteria: ${criteria_json}\n")
+    p.push("G1 reuse audit: ${reuse_json}\n")
+    p.push("Repository files:\n${repo_files}\n")
+    if prev_feedback.len() > 0 {
+        p.push("\nPrevious attempt was refused: ${prev_feedback}\n")
+    }
+    p.push("Required checklist items:\n${cl}\n")
+    p.push("Respond ONLY with a single fenced ```json block matching this exact schema:\n")
+    p.push("```json\n{\"chosen_option\": \"...\", \"alternatives\": [\"...\"], \"tasks\": [\"...\"], \"checklist\": [{\"id\": \"alternatives_compared\", \"answer\": \"...\"}, {\"id\": \"tests_named\", \"answer\": \"...\"}, {\"id\": \"rollback_considered\", \"answer\": \"...\"}]}\n```")
+    p
+}
+
+pub fn build_coder_prompt(request: str, criteria_json: str, reuse_json: str, arch_json: str, test_cmd: str, feedback: str) -> str {
+    let p = "You are the Coder Agent working inside an isolated git worktree.\n"
+    p.push("Feature request: ${request}\n")
+    p.push("G0 acceptance criteria: ${criteria_json}\n")
+    p.push("G1 reuse audit: ${reuse_json}\n")
+    p.push("G2 architecture & tasks: ${arch_json}\n")
+    p.push("Verification command that the factory will run after you finish: ${test_cmd}\n")
+    if feedback.len() > 0 {
+        p.push("\nIMPORTANT - Fix these issues from the previous attempt:\n${feedback}\n")
+    }
+    p.push("Implement the feature cleanly in this working directory, add thorough unit tests covering every acceptance criterion, and run the test command to verify before replying with a concise summary. Do not commit; the factory commits after independent review.")
+    p
+}
+
+pub fn build_reviewer_prompt(request: str, criteria_json: str, test_cmd: str, test_out: str, diff_text: str) -> str {
+    let p = "You are the Adversarial Reviewer Agent in a strict software factory. Do NOT edit files and do NOT run any shell commands or tools — all available context (acceptance criteria, computed test output, and the complete git diff against the base commit) is provided below.\n"
+    p.push("Feature request: ${request}\n")
+    p.push("G0 acceptance criteria: ${criteria_json}\n")
+    p.push("Computed test command (${test_cmd}) PASSED with output:\n${test_out}\n")
+    p.push("Complete change set that will be committed, computed as `git add -A && git diff --cached <base_sha>` (tracked edits, deletions, and all new files including binaries, which appear as git's 'Binary files differ' marker). The factory only sends this prompt when the diff is complete and within 24 KB; nothing is omitted or trimmed:\n${diff_text}\n")
+    p.push("Critique the diff strictly against every acceptance criterion, edge cases, and code quality. Only approve if all acceptance criteria are genuinely satisfied by the diff and tested.\n")
+    p.push("Respond ONLY with a single fenced ```json block matching this exact schema:\n")
+    p.push("```json\n{\"verdict\": \"approve\", \"summary\": \"...\", \"issues\": []}\n```")
+    p
+}
+
+priv fn strip_nul(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let buf: Vec<u8> = []
+    for b in bytes {
+        if b != 0u8 { buf.push(b) }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}

@@ -1,0 +1,1654 @@
+/// Autonomous end-to-end SDLC runner (`blood_factory run`) and reusable verified build loop.
+/// Every transition passes through the `pkg/verify`-proved `sdlc_step` and `engine_step` functions
+/// and persists full evidence, agent outputs, and refusals to the SQLite ledger.
+namespace blood_factory
+
+@derive(std.Json)
+pub struct AutoRunConfig {
+    pub story_id: str,
+    pub repo: str,
+    pub request: str,
+    pub test_cmd: str,
+    pub plan_mode: PlanGateMode,
+    pub pack: MethodologyPack,
+    pub factory_cfg: FactoryConfig,
+}
+
+@derive(std.Json)
+pub struct BuildLoopOutcome {
+    pub ok: bool,
+    pub story_id: str,
+    pub final_stage: str,
+    pub attempts: u64,
+    pub verify_failures: u64,
+    pub review_rejections: u64,
+    pub branch: str,
+    pub merged: bool,
+    pub summary: str,
+    pub elapsed_ms: u64,
+}
+
+@derive(std.Json)
+pub struct AutoRunReport {
+    pub story_id: str,
+    pub final_stage: str,
+    pub reuse_verdict: str,
+    pub attempts: u64,
+    pub verify_failures: u64,
+    pub review_rejections: u64,
+    pub branch: str,
+    pub merged: bool,
+    pub elapsed_ms: u64,
+    pub summary: str,
+}
+
+priv fn auto_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn log_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[factory] ${msg}")
+}
+
+/// Detects a real test command for `repo`. Never defaults to a no-op pass.
+pub fn detect_test_cmd(repo: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("${repo}/package.blood")? {
+        return "BLOOD_NO_VERDICT_CACHE=1 blood test"
+    }
+    if std.sys.Fs.exists("${repo}/package.json")? {
+        return "npm test"
+    }
+    if std.sys.Fs.exists("${repo}/tests")? || std.sys.Fs.exists("${repo}/pyproject.toml")? {
+        return "python3 -m unittest discover -s tests -v"
+    }
+    "echo 'no test command detected for repo' >&2; exit 1"
+}
+
+pub fn list_repo_files(repo: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = std.sys.Process.run_status(std.sys.Command {
+        program: "git",
+        args: ["ls-files"],
+        cwd: repo.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 15_000_000_000,
+    })?
+    let t = std.text.trim(out.stdout)
+    if t.len() == 0 { "(no tracked files)" } else { t }
+}
+
+priv fn verify_evidence_paths(repo: str, paths: Vec<str>) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let missing: Vec<str> = []
+    for p in paths {
+        let clean = std.text.trim(p)
+        if clean.len() == 0 { continue }
+        if std.text.starts_with(clean, "/") || std.text.contains(clean, "..") || !std.sys.Fs.exists("${repo}/${clean}")? {
+            missing.push(clean)
+        }
+    }
+    if missing.len() == 0 { return .None }
+    let out = "G1 reuse audit refused: evidence_paths not found in repo: "
+    let first = true
+    for m in missing {
+        if !first { out.push(", ") }
+        out.push(m)
+        first = false
+    }
+    .Some(out)
+}
+
+priv fn truncate_str(s: str, max_bytes: u64) -> str {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() <= max_bytes { return s.clone() }
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < max_bytes {
+        buf.push(bytes[i])
+        i += 1
+    }
+    let out = std.text.from_utf8_lossy(buf.view_of())
+    out.push("\n... [truncated]")
+    out
+}
+
+priv fn run_shell_in(cwd: str, script: str, timeout_ns: u64) -> (i64, str, str, u64) needs { std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    try {
+        let out = std.sys.Process.run_status(std.sys.Command {
+            program: "sh",
+            args: ["-c", script.clone()],
+            cwd: cwd.clone(),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns,
+        })?
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        (exit_code_of(out.status), out.stdout, out.stderr, elapsed_ms)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+            (-1, "", "command io/timeout error (${kind}) on ${path}", elapsed_ms)
+        }
+    }
+}
+
+priv fn run_git_safe(cwd: str, args: Vec<str>, timeout_ns: u64) -> (i64, str, str) needs { std.sys.Process } {
+    try {
+        let out = std.sys.Process.run_status(std.sys.Command {
+            program: "git",
+            args: args.clone(),
+            cwd: cwd.clone(),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns,
+        })?
+        (exit_code_of(out.status), out.stdout, out.stderr)
+    } catch {
+        std.sys.IoError { kind, path } => (-1, "", "git io/timeout error (${kind}) on ${path}"),
+    }
+}
+
+/// Outcome of collecting the reviewer diff. `complete` is false when the reviewer cannot be shown
+/// every change that `git add -A` would commit (oversized diff, git error, empty base SHA).
+pub struct ReviewDiff {
+    pub text: str,
+    pub complete: bool,
+    pub reason: str,
+    /// `git write-tree` of the staged worktree the reviewer saw (R3-2).
+    pub tree: str,
+}
+
+pub const REVIEW_DIFF_MAX_BYTES: u64 = 24000
+
+/// Builds the reviewer diff exactly as it will be committed: `git add -A` (stages tracked edits,
+/// deletions, and every non-ignored untracked file, including binaries and dependency dirs),
+/// then `git diff --cached --no-renames <base_sha>`. Nothing is skipped silently: binary files show
+/// git's "Binary files ... differ" marker, and an oversized diff is reported as incomplete so the
+/// caller rejects the attempt instead of reviewing a trimmed diff.
+pub fn collect_worktree_diff(wt: str, base_sha: str) -> ReviewDiff needs { std.sys.Process } {
+    if std.text.trim(base_sha.clone()).len() == 0 {
+        return ReviewDiff { text: "", complete: false, reason: "base SHA is empty (git rev-parse HEAD failed)", tree: "" }
+    }
+    let (st_ec, st, st_err) = run_git_safe(wt.clone(), ["status", "--short", "--untracked-files=all"], 15_000_000_000)
+    let (add_ec, _, add_err) = run_git_safe(wt.clone(), ["add", "-A"], 30_000_000_000)
+    if add_ec != 0 {
+        return ReviewDiff { text: "", complete: false, reason: "git add -A failed in worktree: ${one_line_pub(add_err)}", tree: "" }
+    }
+    let (ns_ec, names, ns_err) = run_git_safe(wt.clone(), ["diff", "--cached", "--no-renames", "--text", "--no-ext-diff", "--no-textconv", "--name-status", base_sha.clone()], 30_000_000_000)
+    let (d_ec, diff, d_err) = run_git_safe(wt.clone(), ["diff", "--cached", "--no-renames", "--text", "--no-ext-diff", "--no-textconv", "--no-color", base_sha.clone()], 30_000_000_000)
+    if ns_ec != 0 || d_ec != 0 {
+        return ReviewDiff { text: "", complete: false, reason: "git diff --cached failed: ${one_line_pub(ns_err)} ${one_line_pub(d_err)}", tree: "" }
+    }
+    let (wt_ec, tree_raw, wt_err) = run_git_safe(wt.clone(), ["write-tree"], 15_000_000_000)
+    let tree = std.text.trim(tree_raw)
+    if wt_ec != 0 || tree.len() == 0 {
+        return ReviewDiff { text: "", complete: false, reason: "git write-tree failed: ${one_line_pub(wt_err)}", tree: "" }
+    }
+    let status_txt = if st_ec == 0 { st } else { "[git status failed: ${one_line_pub(st_err)}]" }
+    let header = "=== REVIEW DIFF: git add -A && git diff --cached ${base_sha} (every file that will be committed) ===
+"
+    let combined = "${header}=== git status --short ===
+${status_txt}
+=== changed files (name-status) ===
+${names}
+=== full diff ===
+${diff}"
+    let size = std.bytes.of_str(combined).len()
+    if size > REVIEW_DIFF_MAX_BYTES {
+        let listing = truncate_str(names, 4000)
+        return ReviewDiff {
+            text: "=== REVIEW DIFF TOO LARGE: ${size} bytes > ${REVIEW_DIFF_MAX_BYTES} byte review limit; NOT shown to reviewer ===
+=== changed files (name-status) ===
+${listing}",
+            complete: false,
+            reason: "review diff is ${size} bytes, above the ${REVIEW_DIFF_MAX_BYTES} byte limit; refusing to review a truncated diff",
+            tree,
+        }
+    }
+    if std.text.trim(diff.clone()).len() == 0 {
+        // R3-2: an empty change set can never be a completed story.
+        return ReviewDiff { text: "${combined}
+=== NO CHANGES vs base ${base_sha} ===", complete: false, reason: "no changes vs base ${base_sha}: nothing to review or merge", tree }
+    }
+    ReviewDiff { text: "${combined}
+=== END OF REVIEW DIFF (complete, ${size} bytes, nothing omitted) ===", complete: true, reason: "", tree }
+}
+
+@derive(sql.Row)
+pub struct DbListRow {
+    pub seq: i64,
+    pub name: str,
+    pub file: str,
+}
+
+/// Canonical absolute path (symlinks, '.', '..' and trailing slashes resolved).
+/// Falls back to `realpath -m` for paths that do not exist yet (e.g. a new --db file),
+/// and to the trimmed input if neither works.
+pub fn canonical_path(p: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let t = std.text.trim(p)
+    if t.len() == 0 { return t }
+    let r = try { std.sys.Fs.resolve(t)? } catch { std.sys.IoError { .. } => "" }
+    if r.len() > 0 { return r }
+    let (ec, out, _) = run_cmd_safe("realpath", ["-m", "--", t.clone()], ".", 15_000_000_000)
+    let rt = std.text.trim(out)
+    if ec == 0 && rt.len() > 0 { return rt }
+    t
+}
+
+priv fn run_cmd_safe(program: str, args: Vec<str>, cwd: str, timeout_ns: u64) -> (i64, str, str) needs { std.sys.Process } {
+    try {
+        let out = std.sys.Process.run_status(std.sys.Command {
+            program: program.clone(),
+            args: args.clone(),
+            cwd: cwd.clone(),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns,
+        })?
+        (exit_code_of(out.status), out.stdout, out.stderr)
+    } catch {
+        std.sys.IoError { kind, path } => (-1, "", "io/timeout error (${kind}) on ${path}"),
+    }
+}
+
+/// True if two repo paths denote the same location (compared canonically, then as trimmed strings).
+pub fn same_repo_path(a: str, b: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let ta = std.text.trim(a)
+    let tb = std.text.trim(b)
+    if ta == tb { return true }
+    if ta.len() == 0 || tb.len() == 0 { return false }
+    canonical_path(ta) == canonical_path(tb)
+}
+
+/// Absolute path of the open ledger database ("" for in-memory databases).
+priv fn ledger_db_file() -> str needs { sql.Db } {
+    try {
+        let rows = sql"PRAGMA database_list".query_as<DbListRow>()?
+        for r in rows {
+            if r.name == "main" { return std.text.trim(r.file) }
+        }
+        ""
+    } catch {
+        sql.Error.Internal => "",
+        sql.Error.Busy => "",
+        sql.Error.Connection => "",
+        sql.Error.Constraint => "",
+        sql.Error.Decode => "",
+        sql.Error.ForeignKeyViolation => "",
+        sql.Error.MigrationMismatch { .. } => "",
+        sql.Error.NotFound => "",
+        sql.Error.Syntax { .. } => "",
+        sql.Error.Timeout => "",
+        sql.Error.Transaction => "",
+        sql.Error.UniqueViolation => "",
+        sql.Error.Usage => "",
+    }
+}
+
+priv fn ledger_suffixes() -> Vec<str> { ["", "-wal", "-shm", "-journal"] }
+
+priv fn path_parent(p: str) -> str {
+    try { std.path.parent_in(std.path.host_flavor(), p)? } catch { std.NotFound => "" }
+}
+
+priv fn path_base(p: str) -> str {
+    try { std.path.file_name_in(std.path.host_flavor(), p)? } catch { std.NotFound => "" }
+}
+
+priv fn fs_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Ledger file names that live directly inside `repo` and must survive a rollback: the open ledger
+/// (whatever its --db path) plus the default `<repo>/.blood-factory.db`, each with -wal/-shm/-journal.
+priv fn ledger_files_in_repo(repo: str) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Process } {
+    let bases: Vec<str> = []
+    let db = ledger_db_file()
+    if db.len() > 0 { bases.push(db) }
+    bases.push("${repo}/.blood-factory.db")
+    let out: Vec<str> = []
+    let repo_c = canonical_path(repo)
+    for b in bases {
+        for sfx in ledger_suffixes() {
+            let f = "${b}${sfx}"
+            let parent = path_parent(f.clone())
+            if parent.len() == 0 { continue }
+            if canonical_path(parent) == repo_c {
+                let name = path_base(f)
+                if name.len() > 0 && !out.contains(name) { out.push(name) }
+            }
+        }
+    }
+    out
+}
+
+priv fn file_digest(path: str) -> str needs { std.sys.Process } {
+    let (ec, out, _) = run_cmd_safe("sha256sum", ["--", path.clone()], ".", 15_000_000_000)
+    if ec != 0 { return "" }
+    std.text.trim(out)
+}
+
+pub struct LedgerBackup {
+    pub dir: str,
+    pub names: Vec<str>,
+    pub present: Vec<bool>,
+    pub digests: Vec<str>,
+}
+
+/// Moves ledger files inside the repo into the git dir (never touched by reset) before a rollback.
+/// Moving (hard-linking, then unlinking the repo path) keeps the inode, so the open SQLite
+/// connection keeps writing to the same file while git resets main; the file is linked back
+/// afterwards. If the link cannot be made, the file is copied and left in place instead.
+priv fn backup_ledger_files(repo: str) -> LedgerBackup needs { sql.Db, std.sys.Fs, std.sys.Process } {
+    let names = ledger_files_in_repo(repo)
+    let (gd_ec, gd_out, _) = run_git_safe(repo.clone(), ["rev-parse", "--absolute-git-dir"], 15_000_000_000)
+    let git_dir = if gd_ec == 0 { std.text.trim(gd_out) } else { "" }
+    let dir = if git_dir.len() > 0 { "${git_dir}/blood-factory-ledger-backup" } else { "" }
+    let present: Vec<bool> = []
+    let digests: Vec<str> = []
+    if dir.len() > 0 {
+        let _ = try std.sys.Fs.remove_tree(dir.clone())
+        let _ = try std.sys.Fs.make_dir_all(dir.clone())
+    }
+    let i: u64 = 0
+    for n in names {
+        let src = "${repo}/${n}"
+        let exists = fs_exists(src.clone())
+        if exists && dir.len() > 0 {
+            let (lc, _, _) = run_cmd_safe("ln", ["--", src.clone(), "${dir}/${i}"], ".", 15_000_000_000)
+            if lc == 0 {
+                let _ = run_cmd_safe("rm", ["-f", "--", src.clone()], ".", 15_000_000_000)
+            } else {
+                let _ = try std.sys.Fs.copy_file(src.clone(), "${dir}/${i}")
+            }
+            digests.push(file_digest("${dir}/${i}"))
+        } else {
+            digests.push("")
+        }
+        present.push(exists && dir.len() > 0 && fs_exists("${dir}/${i}"))
+        i += 1
+    }
+    LedgerBackup { dir, names, present, digests }
+}
+
+/// Restores any ledger file that the rollback deleted or overwrote. Returns a note.
+priv fn restore_ledger_files(repo: str, b: LedgerBackup) -> str needs { std.sys.Fs, std.sys.Process } {
+    if b.dir.len() == 0 { return "" }
+    let restored: Vec<str> = []
+    let i: u64 = 0
+    while i < b.names.len() {
+        let dst = "${repo}/${b.names[i]}"
+        if b.present[i] {
+            let saved = "${b.dir}/${i}"
+            // Drop whatever the reset put at the ledger path (a committed old copy, or nothing).
+            let _ = run_cmd_safe("rm", ["-f", "--", dst.clone()], ".", 15_000_000_000)
+            let (mc, _, _) = run_cmd_safe("ln", ["--", saved.clone(), dst.clone()], ".", 15_000_000_000)
+            if mc == 0 {
+                restored.push(b.names[i].clone())
+            } else {
+                let ok = try { let _ = std.sys.Fs.copy_file(saved.clone(), dst.clone())?; true } catch { std.sys.IoError { .. } => false }
+                if ok { restored.push(b.names[i].clone()) } else { restored.push("${b.names[i]} (RESTORE FAILED, copy kept in ${saved})") }
+            }
+        }
+        i += 1
+    }
+    let failed_restore = false
+    for r in restored {
+        if std.text.contains(r, "RESTORE FAILED") { failed_restore = true }
+    }
+    // Keep the backup directory if a restore failed, so the ledger copy is not lost.
+    if !failed_restore { let _ = try std.sys.Fs.remove_tree(b.dir.clone()) }
+    if restored.len() == 0 { return "" }
+    let s = " (ledger preserved across rollback: "
+    let first = true
+    for r in restored {
+        if !first { s.push(", ") }
+        s.push(r)
+        first = false
+    }
+    s.push(")")
+    s
+}
+
+priv fn porcelain_entry(l: str) -> (str, str) {
+    let lb = std.bytes.of_str(l)
+    if lb.len() <= 3 { return (l.clone(), l.clone()) }
+    let cb: Vec<u8> = [lb[0], lb[1]]
+    let pb: Vec<u8> = []
+    let k: u64 = 3
+    while k < lb.len() {
+        pb.push(lb[k])
+        k += 1
+    }
+    (std.text.from_utf8_lossy(cb.view_of()), std.text.trim(std.text.from_utf8_lossy(pb.view_of())))
+}
+
+priv fn is_factory_owned_path(path: str) -> bool {
+    if std.text.starts_with(path, ".blood-factory.db") || std.text.starts_with(path, ".factory-worktrees") { return true }
+    false
+}
+
+/// Clean-main check that also ignores the open ledger's files when they live directly in the repo
+/// under a custom --db name (ledger_files_in_repo).
+priv fn main_tree_clean_ledger(repo: str) -> (bool, str) needs { std.sys.Process, std.sys.Fs, sql.Db } {
+    let (clean, detail) = main_tree_clean(repo.clone())
+    if clean { return (true, detail) }
+    let names = ledger_files_in_repo(repo)
+    let relevant = ""
+    for line in std.text.split(detail, "
+") {
+        let l = std.text.trim_end(line)
+        if std.text.trim(l.clone()).len() == 0 { continue }
+        let (_, path) = porcelain_entry(l.clone())
+        if names.contains(path) { continue }
+        relevant.push(l)
+        relevant.push("
+")
+    }
+    (std.text.trim(relevant.clone()).len() == 0, relevant)
+}
+
+/// Untracked Python bytecode / test caches never count as dirt on main.
+priv fn strip_trailing_slash(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    if b.len() > 1 && b[b.len() - 1] == 47u8 {
+        let o: Vec<u8> = []
+        let i: u64 = 0
+        while i + 1 < b.len() {
+            o.push(b[i])
+            i += 1
+        }
+        return std.text.from_utf8_lossy(o.view_of())
+    }
+    path.clone()
+}
+
+priv fn is_test_junk_path(path: str) -> bool {
+    let p = if std.text.ends_with(path, "/") { strip_trailing_slash(path) } else { path.clone() }
+    if p == "__pycache__" || std.text.starts_with(p, "__pycache__/") || std.text.contains(p, "/__pycache__/") || std.text.ends_with(p, "/__pycache__") {
+        return true
+    }
+    if std.text.ends_with(p, ".pyc") || std.text.ends_with(p, ".pyo") { return true }
+    if p == ".pytest_cache" || std.text.starts_with(p, ".pytest_cache/") || std.text.contains(p, "/.pytest_cache/") { return true }
+    false
+}
+
+/// Fingerprint of main's HEAD plus working-tree changes (with content hashes), excluding
+/// factory-owned artifacts and untracked test junk. Detects edits made to main while the
+/// merged test gate runs.
+priv fn main_fingerprint(repo: str) -> str needs { std.sys.Process, std.sys.Fs, sql.Db } {
+    let ledger_names = ledger_files_in_repo(repo)
+    let (h_ec, head, _) = run_git_safe(repo.clone(), ["rev-parse", "HEAD"], 15_000_000_000)
+    let (s_ec, st, _) = run_git_safe(repo.clone(), ["status", "--porcelain", "--untracked-files=all"], 15_000_000_000)
+    if h_ec != 0 || s_ec != 0 { return "FINGERPRINT-UNAVAILABLE" }
+    let out = "HEAD ${std.text.trim(head)}\n"
+    for line in std.text.split(st, "\n") {
+        let l = std.text.trim_end(line)
+        if std.text.trim(l.clone()).len() == 0 { continue }
+        let (code, path) = porcelain_entry(l)
+        if is_factory_owned_path(path.clone()) || ledger_names.contains(path.clone()) { continue }
+        // Untracked files are never removed by reset --hard, so they cannot be lost by a rollback.
+        if code == "??" { continue }
+        out.push("${code} ${path}\n")
+        let (hc, hout, _) = run_cmd_safe("sh", ["-c", "if [ -f \"$$1\" ]; then sha256sum -- \"$$1\" | cut -d' ' -f1; elif [ -L \"$$1\" ]; then readlink -- \"$$1\"; else echo none; fi", "fp", path.clone()], repo.clone(), 15_000_000_000)
+        out.push("  ${std.text.trim(hout)} ${hc}\n")
+    }
+    out
+}
+
+/// R2-4/R2-5: abort any in-progress merge, reset main to `main_before`, and verify HEAD == main_before.
+/// Returns "" on success, or a warning note describing the failed rollback.
+/// R2-4/R2-5: abort any in-progress merge, reset main to `main_before`, and verify HEAD == main_before.
+/// Ledger safety: the factory ledger files inside the repo (.blood-factory.db and -wal/-shm/-journal,
+/// or a custom --db inside the repo) are copied into the git dir first and restored afterwards if the
+/// reset deleted or overwrote them (e.g. a ledger that was staged but not committed).
+/// Returns a note: success, or a warning describing the failed rollback.
+priv fn rollback_main(repo: str, main_before: str) -> str needs { std.sys.Process, std.sys.Fs, sql.Db } {
+    if std.text.trim(main_before.clone()).len() == 0 {
+        return " (WARNING: rollback skipped: main_before SHA unknown)"
+    }
+    let backup = backup_ledger_files(repo.clone())
+    let _ = run_git_safe(repo.clone(), ["merge", "--abort"], 15_000_000_000)
+    let (rb_ec, _, rb_err) = run_git_safe(repo.clone(), ["reset", "--hard", main_before.clone()], 15_000_000_000)
+    let ledger_note = restore_ledger_files(repo.clone(), backup)
+    let (h_ec, head_after, h_err) = run_git_safe(repo.clone(), ["rev-parse", "HEAD"], 15_000_000_000)
+    if rb_ec != 0 || h_ec != 0 || std.text.trim(head_after.clone()) != main_before {
+        return " (WARNING: rollback failed: reset exit=${rb_ec} ${one_line_pub(rb_err)} HEAD=${std.text.trim(head_after)} expected=${main_before} ${one_line_pub(h_err)})${ledger_note}"
+    }
+    " (main rolled back to ${main_before}, HEAD verified)${ledger_note}"
+}
+
+/// Rollback that refuses to run if main changed since `expected_fp` (edits made while the merged
+/// test gate ran). Returns (rolled_back, note).
+priv fn guarded_rollback(repo: str, main_before: str, expected_fp: str) -> (bool, str) needs { std.sys.Process, std.sys.Fs, sql.Db } {
+    let now_fp = main_fingerprint(repo.clone())
+    if expected_fp == "FINGERPRINT-UNAVAILABLE" || now_fp == "FINGERPRINT-UNAVAILABLE" || now_fp != expected_fp {
+        return (false, " (WARNING: rollback NOT performed: main changed while the merged test gate ran, or its state could not be read; the merged commit and those edits were left in place for the operator to inspect)")
+    }
+    (true, rollback_main(repo, main_before))
+}
+
+/// R2-4: true only if `git status --porcelain` succeeds and reports nothing (tracked or untracked).
+priv fn main_tree_clean(repo: str) -> (bool, str) needs { std.sys.Process } {
+    let (ec, out, err) = run_git_safe(repo.clone(), ["status", "--porcelain", "--untracked-files=all"], 15_000_000_000)
+    if ec != 0 { return (false, "git status failed: ${one_line_pub(err)}") }
+    // R3-1: ignore artifacts the factory itself creates inside the repo: the default ledger
+    // `.blood-factory.db` (+ -wal/-shm/-journal) and `.factory-worktrees/`.
+    let relevant = ""
+    for line in std.text.split(out, "
+") {
+        // Keep the leading status column: " M path" starts with a space.
+        let l = std.text.trim_end(line)
+        if std.text.trim(l.clone()).len() == 0 { continue }
+        let lb = std.bytes.of_str(l)
+        let path = if lb.len() > 3 {
+            let pb: Vec<u8> = []
+            let k: u64 = 3
+            while k < lb.len() {
+                pb.push(lb[k])
+                k += 1
+            }
+            std.text.trim(std.text.from_utf8_lossy(pb.view_of()))
+        } else { l.clone() }
+        let (code, _) = porcelain_entry(l.clone())
+        let factory_owned = is_factory_owned_path(path.clone()) || (code == "??" && is_test_junk_path(path.clone()))
+        if !factory_owned {
+            relevant.push(l)
+            relevant.push("
+")
+        }
+    }
+    if std.text.trim(relevant.clone()).len() > 0 { return (false, std.text.trim(relevant)) }
+    (true, "")
+}
+
+/// A ledger file inside the repo that the operator staged (e.g. `git add -f .blood-factory.db`) makes
+/// `git merge` fail ("local changes would be overwritten") or get committed into main. Unstage the
+/// factory ledger files (index only; working-tree files untouched) before merging.
+priv fn unstage_ledger_files(repo: str) needs { sql.Db, std.sys.Fs, std.sys.Process } {
+    for n in ledger_files_in_repo(repo.clone()) {
+        let (ec, out, _) = run_git_safe(repo.clone(), ["ls-files", "--cached", "--", n.clone()], 15_000_000_000)
+        let (hc, hout, _) = run_git_safe(repo.clone(), ["ls-tree", "--name-only", "HEAD", "--", n.clone()], 15_000_000_000)
+        if ec == 0 && std.text.trim(out).len() > 0 && hc == 0 && std.text.trim(hout).len() == 0 {
+            let _ = run_git_safe(repo.clone(), ["rm", "--cached", "-f", "-q", "--", n.clone()], 15_000_000_000)
+        }
+    }
+}
+
+priv fn cleanup_worktree(repo: str, wt: str) needs { std.sys.Process, std.sys.Fs } {
+    let _ = try std.sys.Process.run_status(std.sys.Command {
+        program: "git",
+        args: ["worktree", "remove", "--force", wt.clone()],
+        cwd: repo.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30_000_000_000,
+    })
+    let _ = try std.sys.Process.run_status(std.sys.Command {
+        program: "git",
+        args: ["worktree", "prune"],
+        cwd: repo.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 15_000_000_000,
+    })
+    let _ = try std.sys.Fs.remove_tree(wt)
+}
+
+priv fn latest_gate_payload(story_id: str, gate_name: str) -> str needs { sql.Db } fails { sql.Error } {
+    let rows = ledger_gate_results(story_id)?
+    let out = ""
+    for r in rows {
+        if r.gate == gate_name && r.passed != 0 {
+            out = r.payload_json.clone()
+        }
+    }
+    out
+}
+
+/// Runs the verified Build loop for a story already in stage `Build` (after G0, G1, G2, PlanGate).
+/// Uses `engine_step` + `sdlc_step`, creates a real git worktree, runs coder (or `worker_cmd_override`),
+/// runs the real Computed `test_cmd`, runs adversarial reviewer (or `review_cmd_override`),
+/// commits, merges into the repo's active branch, and re-verifies `test_cmd` on main.
+pub fn run_story_build_loop(
+    story_id: str,
+    repo: str,
+    test_cmd: str,
+    factory_cfg: FactoryConfig,
+    worker_cmd_override: str,
+    review_cmd_override: str,
+) -> BuildLoopOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, sql.Db } fails { std.sys.IoError, sql.Error, FactoryError } {
+    if !is_valid_story_id(story_id.clone()) {
+        fail factory_error(story_id, "invalid story_id: must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    }
+    let t_start = std.sys.Clock.now()
+    let row = match ledger_get_story(story_id.clone())? {
+        .Some(r) => r,
+        .None => fail factory_error(story_id, "story not found"),
+    }
+    let st = row.to_state()
+    if st.stage != .Build || !st.g0_passed || !st.g1_passed || !st.g2_passed || !st.plan_approved {
+        fail factory_error(story_id, "story must be in Build stage with G0/G1/G2/PlanGate passed; currently ${st.stage.name()}")
+    }
+
+    let criteria_json = latest_gate_payload(story_id.clone(), "G0_Discovery")?
+    let reuse_json = latest_gate_payload(story_id.clone(), "G1_ReuseAudit")?
+    let arch_json = latest_gate_payload(story_id.clone(), "G2_Architecture")?
+
+    // R2-2: the build must run in the repo pinned before PlanGate; never switch repos here.
+    if std.text.trim(repo.clone()).len() == 0 {
+        fail factory_error(story_id, "repo_path is empty: story has no pinned repository")
+    }
+    let pinned_meta = ledger_get_story_meta(story_id.clone())?
+    if pinned_meta is .Some(pm) {
+        let pinned = std.text.trim(pm.repo_path.clone())
+        if pinned.len() > 0 && !same_repo_path(pinned, repo.clone()) {
+            fail factory_error(story_id, "repo_path mismatch: story is pinned to '${pinned}', refusing to build in '${repo}'")
+        }
+    }
+    // R2-1: Resolve empty test_cmd inside run_story_build_loop so approve --run-build never executes empty sh -c ""
+    let stored_tc = match pinned_meta {
+        .Some(pm) => std.text.trim(pm.test_cmd),
+        .None => "",
+    }
+    let effective_test_cmd = if std.text.trim(test_cmd.clone()).len() > 0 {
+        test_cmd.clone()
+    } else if stored_tc.len() > 0 {
+        stored_tc
+    } else {
+        detect_test_cmd(repo.clone())?
+    }
+    if std.text.trim(effective_test_cmd.clone()).len() == 0 {
+        fail factory_error(story_id, "test_cmd cannot be empty: refusing to run an empty test gate")
+    }
+    let branch = "factory/${story_id}"
+    let wt_parent = "${repo}/.factory-worktrees"
+    let wt = "${wt_parent}/${story_id}"
+    // R2-5: clean the worktree on every exit, including `?` error returns (registered before any fallible step).
+    defer cleanup_worktree(repo, wt)
+    ledger_put_story_meta(story_id.clone(), repo.clone(), effective_test_cmd.clone(), branch.clone())?
+
+    // R3-1: refuse early (before spending agent calls) if main is dirty; story stays in Build for retry.
+    let (clean_before, dirty_before) = main_tree_clean_ledger(repo.clone())
+    if !clean_before {
+        ledger_record_refusal(story_id.clone(), "BUILD", Refusal {
+            reason: "main working tree is not clean: ${one_line_pub(dirty_before)}",
+            next_allowed: "Commit, stash, or remove the uncommitted/untracked files on main, then retry factory_build_start.",
+        }, auto_now_ms())?
+        return BuildLoopOutcome {
+            ok: false,
+            story_id: story_id.clone(),
+            final_stage: st.stage.name(),
+            attempts: 0,
+            verify_failures: st.verify_failures,
+            review_rejections: st.review_rejections,
+            branch,
+            merged: false,
+            summary: "refused build: main working tree is not clean (story stays in Build for retry): ${one_line_pub(dirty_before)}",
+            elapsed_ms: (std.sys.Clock.now() - t_start) / 1_000_000,
+        }
+    }
+
+    // Prepare clean worktree & branch
+    cleanup_worktree(repo.clone(), wt.clone())
+    let _ = try std.sys.Process.run_status(std.sys.Command {
+        program: "git",
+        args: ["branch", "-D", branch.clone()],
+        cwd: repo.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 15_000_000_000,
+    })
+    std.sys.Fs.make_dir_all(wt_parent)?
+
+    // Initialize verified build kernel state (max_retries = max_failures - 1 => max_failures total attempts)
+    let total_lim = if st.max_verify_failures >= st.max_review_rejections { st.max_verify_failures } else { st.max_review_rejections }
+    let max_retries: u64 = if total_lim > 0 { total_lim - 1 } else { 2 }
+    let ts = TaskState.initial(max_retries)
+    let attempts: u64 = 0
+    ledger_put_task(story_id.clone(), ts, attempts, wt.clone())?
+
+    // Queued -> Worktree
+    let prev = ts.phase
+    ts = match engine_step(ts, .Start) {
+        .Some(next) => next,
+        .None => fail factory_error(story_id, "illegal Start transition"),
+    }
+    ledger_transition(story_id.clone(), prev, .Start, ts, (std.sys.Clock.now() - t_start) / 1_000_000)?
+    ledger_put_task(story_id.clone(), ts, attempts, wt.clone())?
+
+    let (add_ec, _, add_err) = run_git_safe(repo.clone(), ["worktree", "add", "-b", branch.clone(), wt.clone()], 30_000_000_000)
+    if add_ec != 0 {
+        cleanup_worktree(repo.clone(), wt.clone())
+        // R2-5: record the failure on the story instead of leaving it silently in Build
+        if sdlc_step(st.clone(), .BuildFail) is .Accepted(ns) {
+            st = ns
+            ledger_put_story(row.id.clone(), row.title.clone(), row.description.clone(), row.pack_id.clone(), st.clone(), auto_now_ms())?
+        }
+        ledger_record_refusal(story_id.clone(), "BUILD", Refusal { reason: "git worktree add failed: ${one_line_pub(add_err)}", next_allowed: "Fix the repository state and retry the build." }, auto_now_ms())?
+        return BuildLoopOutcome {
+            ok: false,
+            story_id: story_id.clone(),
+            final_stage: st.stage.name(),
+            attempts: 0,
+            verify_failures: st.verify_failures,
+            review_rejections: st.review_rejections,
+            branch,
+            merged: false,
+            summary: "git worktree add failed: ${one_line_pub(add_err)}",
+            elapsed_ms: (std.sys.Clock.now() - t_start) / 1_000_000,
+        }
+    }
+
+    // Worktree -> Coding
+    let prev2 = ts.phase
+    ts = match engine_step(ts, .WorktreeReady) {
+        .Some(next) => next,
+        .None => {
+            cleanup_worktree(repo.clone(), wt.clone())
+            fail factory_error(story_id, "illegal WorktreeReady transition")
+        }
+    }
+    ledger_transition(story_id.clone(), prev2, .WorktreeReady, ts, (std.sys.Clock.now() - t_start) / 1_000_000)?
+    ledger_put_task(story_id.clone(), ts, attempts, wt.clone())?
+
+    let (bs_ec, base_sha_raw, _) = run_git_safe(wt.clone(), ["rev-parse", "HEAD"], 15_000_000_000)
+    let base_sha = std.text.trim(base_sha_raw)
+    if bs_ec != 0 || base_sha.len() == 0 {
+        // R2-3: without a base SHA the reviewer cannot be shown the full diff; fail closed.
+        cleanup_worktree(repo.clone(), wt.clone())
+        if sdlc_step(st.clone(), .BuildFail) is .Accepted(ns) {
+            st = ns
+            ledger_put_story(row.id.clone(), row.title.clone(), row.description.clone(), row.pack_id.clone(), st.clone(), auto_now_ms())?
+        }
+        return BuildLoopOutcome {
+            ok: false,
+            story_id: story_id.clone(),
+            final_stage: st.stage.name(),
+            attempts: 0,
+            verify_failures: st.verify_failures,
+            review_rejections: st.review_rejections,
+            branch,
+            merged: false,
+            summary: "could not determine worktree base SHA (git rev-parse HEAD exit=${bs_ec}); refusing to build without a review baseline",
+            elapsed_ms: (std.sys.Clock.now() - t_start) / 1_000_000,
+        }
+    }
+    let feedback = ""
+    let merged = false
+    let summary = ""
+
+    while !ts.phase.is_terminal() && st.stage == .Build {
+        attempts += 1
+        log_line("story ${story_id}: build attempt ${attempts} (coding in ${wt})")
+
+        // 1. Coder step
+        if std.text.trim(worker_cmd_override).len() > 0 {
+            let (ec, so, se, el) = run_shell_in(wt.clone(), worker_cmd_override.clone(), 120_000_000_000)
+            ledger_output(story_id.clone(), attempts, "worker", ec, so, se, el)?
+        } else {
+            let prompt = build_coder_prompt(row.description.clone(), criteria_json.clone(), reuse_json.clone(), arch_json.clone(), effective_test_cmd.clone(), feedback.clone())
+            let res = run_agent("coder", factory_cfg.coder.clone(), wt.clone(), prompt, story_id.clone(), attempts)?
+            log_line("story ${story_id}: coder (${res.cli}) exit=${res.exit_code} (${res.elapsed_ms}ms)")
+        }
+
+        let p_cod = ts.phase
+        ts = match engine_step(ts, .Coded) {
+            .Some(next) => next,
+            .None => {
+                cleanup_worktree(repo.clone(), wt.clone())
+                fail factory_error(story_id, "illegal Coded transition")
+            }
+        }
+        ledger_transition(story_id.clone(), p_cod, .Coded, ts, (std.sys.Clock.now() - t_start) / 1_000_000)?
+        ledger_put_task(story_id.clone(), ts, attempts, wt.clone())?
+
+        // 2. Computed test gate (NEVER trust LLM claim; always execute real test_cmd)
+        log_line("story ${story_id}: running computed test gate: ${effective_test_cmd}")
+        let (t_ec, t_out, t_err, t_el) = run_shell_in(wt.clone(), effective_test_cmd.clone(), 180_000_000_000)
+        ledger_output(story_id.clone(), attempts, "gate", t_ec, t_out.clone(), t_err.clone(), t_el)?
+        let test_passed = t_ec == 0
+        let test_payload = std.json.encode(AgentRunResult {
+            role: "test_gate",
+            cli: effective_test_cmd.clone(),
+            exit_code: t_ec,
+            stdout: truncate_str(t_out.clone(), 4000),
+            stderr: truncate_str(t_err.clone(), 4000),
+            elapsed_ms: t_el,
+            timed_out: t_ec == -1,
+        })
+        ledger_record_gate(story_id.clone(), "TEST_GATE", test_passed, .Computed, test_payload, auto_now_ms())?
+
+        if !test_passed {
+            log_line("story ${story_id}: computed test gate FAILED (exit=${t_ec})")
+            let p_g = ts.phase
+            ts = match engine_step(ts, .GateFail) {
+                .Some(next) => next,
+                .None => {
+                    cleanup_worktree(repo.clone(), wt.clone())
+                    fail factory_error(story_id, "illegal GateFail transition")
+                }
+            }
+            ledger_transition(story_id.clone(), p_g, .GateFail, ts, (std.sys.Clock.now() - t_start) / 1_000_000)?
+            ledger_put_task(story_id.clone(), ts, attempts, wt.clone())?
+
+            match sdlc_step(st.clone(), .VerifyFail) {
+                .Accepted(ns) => {
+                    st = ns
+                    ledger_put_story(row.id.clone(), row.title.clone(), row.description.clone(), row.pack_id.clone(), st.clone(), auto_now_ms())?
+                }
+                .Refused(r) => {
+                    ledger_record_refusal(story_id.clone(), "VerifyFail", r, auto_now_ms())?
+                }
+            }
+            feedback = "Computed test command (${effective_test_cmd}) failed with exit=${t_ec}:\nSTDOUT:\n${truncate_str(t_out, 2000)}\nSTDERR:\n${truncate_str(t_err, 2000)}"
+            summary = "test gate failed (exit=${t_ec})"
+            continue
+        }
+
+        // GateOk -> Review
+        let p_g2 = ts.phase
+        ts = match engine_step(ts, .GateOk) {
+            .Some(next) => next,
+            .None => {
+                cleanup_worktree(repo.clone(), wt.clone())
+                fail factory_error(story_id, "illegal GateOk transition")
+            }
+        }
+        ledger_transition(story_id.clone(), p_g2, .GateOk, ts, (std.sys.Clock.now() - t_start) / 1_000_000)?
+        ledger_put_task(story_id.clone(), ts, attempts, wt.clone())?
+
+        // 3. Adversarial review (different model by default: agy)
+        // Remove Python bytecode caches before staging so the reviewed diff equals the committed diff.
+        let _ = run_shell_in(wt.clone(), "find . -name __pycache__ -type d -not -path './.git/*' -exec rm -rf {} + 2>/dev/null || true", 15_000_000_000)
+        let rd = collect_worktree_diff(wt.clone(), base_sha.clone())
+        let reviewed_tree = rd.tree.clone()
+        let diff_text = rd.text.clone()
+        let review_approved = false
+        let review_summary = ""
+        let review_issues = ""
+
+        if !rd.complete {
+            // R2-3: never review (or approve) a diff the reviewer cannot see in full.
+            review_approved = false
+            review_summary = "review diff incomplete: ${rd.reason}"
+            review_issues = "${review_summary}
+${diff_text}"
+            log_line("story ${story_id}: ${review_summary}")
+            ledger_record_refusal(story_id.clone(), "REVIEW", Refusal {
+                reason: review_summary.clone(),
+                next_allowed: "Reduce the change size or fix the git state; the reviewer only approves fully visible diffs.",
+            }, auto_now_ms())?
+        } else if std.text.trim(review_cmd_override).len() > 0 {
+            let (r_ec, r_out, r_err, r_el) = run_shell_in(wt.clone(), review_cmd_override.clone(), 60_000_000_000)
+            ledger_output(story_id.clone(), attempts, "review", r_ec, r_out.clone(), r_err.clone(), r_el)?
+            review_approved = r_ec == 0
+            review_summary = if review_approved { one_line_pub(r_out) } else { one_line_pub(r_err) }
+            review_issues = review_summary.clone()
+            ledger_record_gate(story_id.clone(), "REVIEW", review_approved, .Computed, std.json.encode(AgentReviewJson {
+                verdict: if review_approved { "approve" } else { "reject" },
+                summary: review_summary.clone(),
+                issues: if review_approved { .None } else { .Some([review_issues.clone()]) },
+            }), auto_now_ms())?
+        } else {
+            let combined_test_out = "STDOUT:\n${truncate_str(t_out.clone(), 1500)}\nSTDERR:\n${truncate_str(t_err.clone(), 1500)}"
+            let r_prompt = build_reviewer_prompt(row.description.clone(), criteria_json.clone(), effective_test_cmd.clone(), combined_test_out, diff_text)
+            let r_res = run_agent("reviewer", factory_cfg.reviewer.clone(), wt.clone(), r_prompt, story_id.clone(), attempts)?
+            log_line("story ${story_id}: reviewer (${r_res.cli}) exit=${r_res.exit_code} (${r_res.elapsed_ms}ms)")
+            if r_res.exit_code == 0 {
+                match parse_review_json(r_res.stdout.clone()) {
+                    .Ok(parsed) => {
+                        review_approved = parsed.verdict == "approve"
+                        review_summary = parsed.summary.clone()
+                        if parsed.issues is .Some(iss) {
+                            for item in iss {
+                                review_issues.push("- ${item}\n")
+                            }
+                        }
+                        ledger_record_gate(story_id.clone(), "REVIEW", review_approved, .SelfReported, std.json.encode(parsed), auto_now_ms())?
+                    }
+                    .Err(e) => {
+                        review_approved = false
+                        review_summary = "invalid reviewer JSON: ${e}"
+                        review_issues = review_summary.clone()
+                        ledger_record_refusal(story_id.clone(), "REVIEW", Refusal {
+                            reason: review_summary.clone(),
+                            next_allowed: "Retry review with strict JSON output.",
+                        }, auto_now_ms())?
+                    }
+                }
+            } else {
+                review_approved = false
+                review_summary = "reviewer CLI failed (exit=${r_res.exit_code}): ${one_line_pub(r_res.stderr)}"
+                review_issues = review_summary.clone()
+                ledger_record_refusal(story_id.clone(), "REVIEW", Refusal {
+                    reason: review_summary.clone(),
+                    next_allowed: "Retry review or check reviewer CLI.",
+                }, auto_now_ms())?
+            }
+        }
+
+        if !review_approved {
+            log_line("story ${story_id}: reviewer REJECTED: ${review_summary}")
+            let p_r = ts.phase
+            ts = match engine_step(ts, .ReviewReject) {
+                .Some(next) => next,
+                .None => {
+                    cleanup_worktree(repo.clone(), wt.clone())
+                    fail factory_error(story_id, "illegal ReviewReject transition")
+                }
+            }
+            ledger_transition(story_id.clone(), p_r, .ReviewReject, ts, (std.sys.Clock.now() - t_start) / 1_000_000)?
+            ledger_put_task(story_id.clone(), ts, attempts, wt.clone())?
+
+            match sdlc_step(st.clone(), .ReviewReject) {
+                .Accepted(ns) => {
+                    st = ns
+                    ledger_put_story(row.id.clone(), row.title.clone(), row.description.clone(), row.pack_id.clone(), st.clone(), auto_now_ms())?
+                }
+                .Refused(r) => {
+                    ledger_record_refusal(story_id.clone(), "ReviewReject", r, auto_now_ms())?
+                }
+            }
+            feedback = "Adversarial reviewer rejected the diff: ${review_summary}\nIssues:\n${review_issues}"
+            summary = "review rejected: ${review_summary}"
+            continue
+        }
+
+        // Review approved! Transition task to Done, commit, remove worktree, merge into main, re-verify tests on main.
+        log_line("story ${story_id}: reviewer APPROVED: ${review_summary}")
+        let p_ok = ts.phase
+        ts = match engine_step(ts, .ReviewOk) {
+            .Some(next) => next,
+            .None => {
+                cleanup_worktree(repo.clone(), wt.clone())
+                fail factory_error(story_id, "illegal ReviewOk transition")
+            }
+        }
+        ledger_transition(story_id.clone(), p_ok, .ReviewOk, ts, (std.sys.Clock.now() - t_start) / 1_000_000)?
+        ledger_put_task(story_id.clone(), ts, attempts, wt.clone())?
+
+        let (ga_ec, _, ga_err) = run_git_safe(wt.clone(), ["add", "-A"], 30_000_000_000)
+        // R3-2: what gets committed must be exactly the tree the reviewer approved.
+        let (pt_ec, post_tree_raw, _) = run_git_safe(wt.clone(), ["write-tree"], 15_000_000_000)
+        let post_tree = std.text.trim(post_tree_raw)
+        let tree_changed = pt_ec != 0 || reviewed_tree.len() == 0 || post_tree != reviewed_tree
+        // R3-2: the coder may have switched branches or detached HEAD; commit onto factory/<id>.
+        let (sym_ec, sym_out, _) = run_git_safe(wt.clone(), ["symbolic-ref", "-q", "HEAD"], 15_000_000_000)
+        let on_branch = sym_ec == 0 && std.text.trim(sym_out) == "refs/heads/${branch}"
+        let sw_ec: i64 = 0
+        let sw_err = ""
+        if !on_branch {
+            log_line("story ${story_id}: worktree HEAD is not on ${branch}; moving the reviewed tree onto ${branch}")
+            let (e1, _, e1err) = run_git_safe(wt.clone(), ["checkout", "-B", branch.clone()], 30_000_000_000)
+            sw_ec = e1
+            sw_err = e1err
+        }
+        let (has_staged_ec, _, _, _) = run_shell_in(wt.clone(), "git diff --cached --quiet HEAD", 15_000_000_000)
+        let c_ec: i64 = if ga_ec != 0 { ga_ec } else { sw_ec }
+        let c_err = if ga_ec != 0 { ga_err } else { sw_err }
+        if c_ec == 0 && has_staged_ec != 0 {
+            let (co_ec, _, co_err) = run_git_safe(wt.clone(), ["commit", "-m", "factory(${story_id}): implement story"], 30_000_000_000)
+            c_ec = co_ec
+            c_err = co_err
+        }
+        if c_ec == 0 {
+            let (bt_ec, bt_raw, _) = run_git_safe(repo.clone(), ["rev-parse", "${branch}^{tree}"], 15_000_000_000)
+            if bt_ec != 0 || std.text.trim(bt_raw) != reviewed_tree {
+                c_ec = -2
+                c_err = "branch ${branch} tree does not equal the reviewed tree"
+            }
+        }
+        if tree_changed {
+            log_line("story ${story_id}: worktree changed after review; refusing to commit unreviewed content")
+            cleanup_worktree(repo.clone(), wt.clone())
+            ledger_record_refusal(story_id.clone(), "BUILD", Refusal {
+                reason: "worktree content changed between review and commit (reviewed tree ${reviewed_tree}, now ${post_tree})",
+                next_allowed: "Retry the build; the reviewer must approve exactly what is committed.",
+            }, auto_now_ms())?
+            match sdlc_step(st.clone(), .BuildFail) {
+                .Accepted(ns) => {
+                    st = ns
+                    ledger_put_story(row.id.clone(), row.title.clone(), row.description.clone(), row.pack_id.clone(), st.clone(), auto_now_ms())?
+                }
+                .Refused(_) => ()
+            }
+            summary = "refused commit: worktree changed after review"
+            break
+        }
+        if c_ec != 0 {
+            log_line("story ${story_id}: git commit failed: ${c_err}")
+            cleanup_worktree(repo.clone(), wt.clone())
+            match sdlc_step(st.clone(), .BuildFail) {
+                .Accepted(ns) => {
+                    st = ns
+                    ledger_put_story(row.id.clone(), row.title.clone(), row.description.clone(), row.pack_id.clone(), st.clone(), auto_now_ms())?
+                }
+                .Refused(_) => ()
+            }
+            summary = "git commit in worktree failed: ${one_line_pub(c_err)}"
+            break
+        }
+
+        cleanup_worktree(repo.clone(), wt.clone())
+
+        unstage_ledger_files(repo.clone())
+        // R2-4: Refuse to merge into a dirty main working tree so rollback can never wipe uncommitted user edits
+        let (clean, dirty_detail) = main_tree_clean_ledger(repo.clone())
+        if !clean {
+            log_line("story ${story_id}: refusing merge into dirty main worktree: ${one_line_pub(dirty_detail)}")
+            // R3-1: leave the story in Build (not terminal Failed) so the build can be retried
+            // with factory_build_start after the operator cleans main.
+            ledger_record_refusal(story_id.clone(), "MERGE", Refusal {
+                reason: "main working tree is not clean: ${one_line_pub(dirty_detail)}",
+                next_allowed: "Commit, stash, or remove the uncommitted/untracked files on main, then retry factory_build_start.",
+            }, auto_now_ms())?
+            summary = "refused merge: main working tree is not clean (uncommitted changes or git status failed): ${one_line_pub(dirty_detail)}"
+            break
+        }
+        // Record main HEAD before merge so we can roll back cleanly if merge or MERGED_TEST_GATE fails (B7/R2-5)
+        let (mb_ec, main_before_raw, _) = run_git_safe(repo.clone(), ["rev-parse", "HEAD"], 15_000_000_000)
+        let main_before = std.text.trim(main_before_raw)
+        if mb_ec != 0 || main_before.len() == 0 {
+            log_line("story ${story_id}: cannot record main HEAD before merge; refusing to merge without a rollback point")
+            if sdlc_step(st.clone(), .BuildFail) is .Accepted(ns) {
+                st = ns
+                ledger_put_story(row.id.clone(), row.title.clone(), row.description.clone(), row.pack_id.clone(), st.clone(), auto_now_ms())?
+            }
+            summary = "refused merge: could not record main HEAD before merge"
+            break
+        }
+        // Merge into main branch using run_git_safe (no shell interpolation, catches timeouts)
+        let (m_ec, _, m_err) = run_git_safe(repo.clone(), ["merge", "--no-ff", branch.clone(), "-m", "Merge ${branch}"], 30_000_000_000)
+        if m_ec != 0 {
+            log_line("story ${story_id}: git merge failed: ${m_err}")
+            let merge_rb_note = rollback_main(repo.clone(), main_before.clone())
+            match sdlc_step(st.clone(), .BuildFail) {
+                .Accepted(ns) => {
+                    st = ns
+                    ledger_put_story(row.id.clone(), row.title.clone(), row.description.clone(), row.pack_id.clone(), st.clone(), auto_now_ms())?
+                }
+                .Refused(_) => ()
+            }
+            summary = "git merge failed: ${one_line_pub(m_err)}${merge_rb_note}"
+            break
+        }
+
+        // Re-run computed test gate on merged main. Snapshot main first so edits made while the
+        // gate runs are detected before any rollback.
+        let fp_after_merge = main_fingerprint(repo.clone())
+        let (mt_ec, mt_out, mt_err, mt_el) = run_shell_in(repo.clone(), effective_test_cmd.clone(), 180_000_000_000)
+        // A ledger error after the merge must still roll main back (guarded against concurrent edits).
+        let rec_ok = try {
+            ledger_output(story_id.clone(), attempts, "merged_gate", mt_ec, mt_out.clone(), mt_err.clone(), mt_el)?
+            true
+        } catch {
+            sql.Error.Internal => false,
+            sql.Error.Busy => false,
+            sql.Error.Connection => false,
+            sql.Error.Constraint => false,
+            sql.Error.Decode => false,
+            sql.Error.ForeignKeyViolation => false,
+            sql.Error.MigrationMismatch { .. } => false,
+            sql.Error.NotFound => false,
+            sql.Error.Syntax { .. } => false,
+            sql.Error.Timeout => false,
+            sql.Error.Transaction => false,
+            sql.Error.UniqueViolation => false,
+            sql.Error.Usage => false,
+        }
+        if !rec_ok {
+            let (_, rb_note) = guarded_rollback(repo.clone(), main_before.clone(), fp_after_merge.clone())
+            log_line("story ${story_id}: ledger error while recording merged gate result${rb_note}")
+            fail factory_error(story_id, "ledger error while recording the merged test gate result${rb_note}")
+        }
+        let rec_ok2 = try {
+            ledger_record_gate(story_id.clone(), "MERGED_TEST_GATE", mt_ec == 0, .Computed, std.json.encode(AgentRunResult {
+            role: "merged_test_gate",
+            cli: effective_test_cmd.clone(),
+            exit_code: mt_ec,
+            stdout: truncate_str(mt_out, 4000),
+            stderr: truncate_str(mt_err.clone(), 4000),
+            elapsed_ms: mt_el,
+            timed_out: mt_ec == -1,
+        }), auto_now_ms())?
+            true
+        } catch {
+            sql.Error.Internal => false,
+            sql.Error.Busy => false,
+            sql.Error.Connection => false,
+            sql.Error.Constraint => false,
+            sql.Error.Decode => false,
+            sql.Error.ForeignKeyViolation => false,
+            sql.Error.MigrationMismatch { .. } => false,
+            sql.Error.NotFound => false,
+            sql.Error.Syntax { .. } => false,
+            sql.Error.Timeout => false,
+            sql.Error.Transaction => false,
+            sql.Error.UniqueViolation => false,
+            sql.Error.Usage => false,
+        }
+        if !rec_ok2 {
+            let (_, rb_note) = guarded_rollback(repo.clone(), main_before.clone(), fp_after_merge.clone())
+            log_line("story ${story_id}: ledger error while recording MERGED_TEST_GATE${rb_note}")
+            fail factory_error(story_id, "ledger error while recording MERGED_TEST_GATE${rb_note}")
+        }
+
+        let (ha_ec, head_after_merge, _) = run_git_safe(repo.clone(), ["rev-parse", "HEAD"], 15_000_000_000)
+        let merge_advanced = ha_ec == 0 && std.text.trim(head_after_merge) != main_before
+        if mt_ec == 0 && !merge_advanced {
+            // R3-2: a no-op merge ("Already up to date") must never count as Done.
+            log_line("story ${story_id}: merge did not advance main HEAD; refusing Done")
+            match sdlc_step(st.clone(), .BuildFail) {
+                .Accepted(ns) => {
+                    st = ns
+                    ledger_put_story(row.id.clone(), row.title.clone(), row.description.clone(), row.pack_id.clone(), st.clone(), auto_now_ms())?
+                }
+                .Refused(_) => ()
+            }
+            summary = "merge did not advance main HEAD (nothing from ${branch} was merged)"
+        } else if mt_ec == 0 {
+            merged = true
+            let done_ok = try {
+                match sdlc_step(st.clone(), .BuildComplete) {
+                    .Accepted(ns) => {
+                        st = ns
+                        ledger_put_story(row.id.clone(), row.title.clone(), row.description.clone(), row.pack_id.clone(), st.clone(), auto_now_ms())?
+                    }
+                    .Refused(r) => {
+                        ledger_record_refusal(story_id.clone(), "BuildComplete", r, auto_now_ms())?
+                    }
+                }
+                true
+            } catch {
+            sql.Error.Internal => false,
+            sql.Error.Busy => false,
+            sql.Error.Connection => false,
+            sql.Error.Constraint => false,
+            sql.Error.Decode => false,
+            sql.Error.ForeignKeyViolation => false,
+            sql.Error.MigrationMismatch { .. } => false,
+            sql.Error.NotFound => false,
+            sql.Error.Syntax { .. } => false,
+            sql.Error.Timeout => false,
+            sql.Error.Transaction => false,
+            sql.Error.UniqueViolation => false,
+            sql.Error.Usage => false,
+            }
+            if !done_ok {
+                merged = false
+                let (rolled_back, rb_note) = guarded_rollback(repo.clone(), main_before.clone(), fp_after_merge.clone())
+                if rolled_back {
+                    // The passing MERGED_TEST_GATE row no longer describes main: record a failing row so a
+                    // later factory_review_submit approve cannot mark the unmerged story Done.
+                    let _ = try ledger_record_gate(story_id.clone(), "MERGED_TEST_GATE", false, .Computed, "invalidated: Done could not be recorded; main rolled back", auto_now_ms())
+                }
+                log_line("story ${story_id}: ledger error while recording Done${rb_note}")
+                fail factory_error(story_id, "ledger error while recording Done after merge${rb_note}")
+            }
+            summary = "merged ${branch} and verified computed tests on main: ${review_summary}"
+        } else {
+            // Roll back broken merge on main and verify HEAD == main_before (B7/R2-4)
+            let (_, rollback_note) = guarded_rollback(repo.clone(), main_before.clone(), fp_after_merge.clone())
+            match sdlc_step(st.clone(), .BuildFail) {
+                .Accepted(ns) => {
+                    st = ns
+                    ledger_put_story(row.id.clone(), row.title.clone(), row.description.clone(), row.pack_id.clone(), st.clone(), auto_now_ms())?
+                }
+                .Refused(_) => ()
+            }
+            summary = "merged test gate failed (exit=${mt_ec}): ${one_line_pub(mt_err)}${rollback_note}"
+        }
+    }
+
+    // Ensure worktree is always cleaned up on every exit path
+    cleanup_worktree(repo.clone(), wt.clone())
+    // Keep the cosmetic tasks row consistent when the story left Build (Blocked/Failed/Done).
+    if st.stage != .Build && !ts.phase.is_terminal() {
+        let synced = TaskState {
+            phase: if st.stage == .Done { .Done } else { .Failed },
+            worktree_locked: false,
+            ..ts.clone()
+        }
+        ledger_put_task(story_id.clone(), synced, attempts, wt.clone())?
+    } else if st.stage != .Build && ts.worktree_locked {
+        let synced = TaskState { worktree_locked: false, ..ts.clone() }
+        ledger_put_task(story_id.clone(), synced, attempts, wt.clone())?
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t_start) / 1_000_000
+    BuildLoopOutcome {
+        ok: st.stage == .Done,
+        story_id: story_id.clone(),
+        final_stage: st.stage.name(),
+        attempts,
+        verify_failures: st.verify_failures,
+        review_rejections: st.review_rejections,
+        branch,
+        merged,
+        summary,
+        elapsed_ms,
+    }
+}
+
+/// Full autonomous SDLC pipeline:
+/// Intake -> G0 Discovery -> G1 ReuseAudit -> G2 Architecture -> PlanGate -> Build -> Done/Blocked/Failed.
+pub fn run_autonomous_story(cfg: AutoRunConfig) -> AutoRunReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, sql.Db } fails { std.sys.IoError, sql.Error, FactoryError } {
+    let t0 = std.sys.Clock.now()
+    ledger_init()?
+    let test_cmd = if std.text.trim(cfg.test_cmd.clone()).len() > 0 {
+        cfg.test_cmd.clone()
+    } else {
+        detect_test_cmd(cfg.repo.clone())?
+    }
+    let repo_files = list_repo_files(cfg.repo.clone())?
+
+    // Validate story_id (B8) and refuse to overwrite an existing story (B10)
+    if !is_valid_story_id(cfg.story_id.clone()) {
+        fail factory_error(cfg.story_id, "invalid story_id: must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    }
+    if ledger_get_story(cfg.story_id.clone())? is .Some(existing) {
+        fail factory_error(cfg.story_id, "story '${existing.id}' already exists in stage ${existing.stage}; refusing to overwrite")
+    }
+
+    // 1. Intake -> Discovery
+    let st = StoryState.initial(cfg.plan_mode.clone(), cfg.pack.max_verify_failures, cfg.pack.max_review_rejections)
+    st = match sdlc_step(st, .StartDiscovery) {
+        .Accepted(ns) => ns,
+        .Refused(r) => fail factory_error(cfg.story_id, r.reason),
+    }
+    let title = truncate_str(cfg.request.clone(), 80)
+    ledger_put_story(cfg.story_id.clone(), title.clone(), cfg.request.clone(), cfg.pack.id.clone(), st.clone(), auto_now_ms())?
+    ledger_pin_pack(cfg.story_id.clone(), cfg.pack.clone())?
+    ledger_put_story_meta(cfg.story_id.clone(), cfg.repo.clone(), test_cmd.clone(), "factory/${cfg.story_id}")?
+
+    let criteria_json = ""
+    let reuse_json = ""
+    let reuse_verdict = ""
+    let arch_json = ""
+
+    // 2. G0 Discovery
+    let g0_feedback = ""
+    let g0_attempt: u64 = 0
+    while st.stage == .Discovery {
+        g0_attempt += 1
+        log_line("story ${cfg.story_id}: G0 Discovery attempt ${g0_attempt} (${cfg.factory_cfg.discovery.cli})")
+        let prompt = build_discovery_prompt(cfg.request.clone(), repo_files.clone(), cfg.pack.clone(), g0_feedback.clone())
+        let res = run_agent("discovery", cfg.factory_cfg.discovery.clone(), cfg.repo.clone(), prompt, cfg.story_id.clone(), g0_attempt)?
+        if res.exit_code != 0 {
+            let ref_obj = Refusal {
+                reason: "discovery agent failed (exit=${res.exit_code}): ${one_line_pub(res.stderr)}",
+                next_allowed: "Retry G0 discovery.",
+            }
+            ledger_record_refusal(cfg.story_id.clone(), "G0_Discovery", ref_obj.clone(), auto_now_ms())?
+            g0_feedback = ref_obj.reason
+            if sdlc_step(st.clone(), .GateFail) is .Accepted(ns) {
+                st = ns
+                ledger_put_story(cfg.story_id.clone(), title.clone(), cfg.request.clone(), cfg.pack.id.clone(), st.clone(), auto_now_ms())?
+            }
+            continue
+        }
+        match parse_discovery_json(res.stdout.clone()) {
+            .Ok(input) => {
+                match apply_discovery(st.clone(), input.clone(), cfg.pack.clone()) {
+                    .Accepted(ns) => {
+                        st = ns
+                        criteria_json = std.json.encode(input)
+                        ledger_put_story(cfg.story_id.clone(), title.clone(), cfg.request.clone(), cfg.pack.id.clone(), st.clone(), auto_now_ms())?
+                        ledger_record_gate(cfg.story_id.clone(), "G0_Discovery", true, .SelfReported, criteria_json.clone(), auto_now_ms())?
+                        log_line("story ${cfg.story_id}: G0 Discovery PASSED")
+                    }
+                    .Refused(r) => {
+                        log_line("story ${cfg.story_id}: G0 Discovery REFUSED: ${r.reason}")
+                        ledger_record_refusal(cfg.story_id.clone(), "G0_Discovery", r.clone(), auto_now_ms())?
+                        ledger_record_gate(cfg.story_id.clone(), "G0_Discovery", false, .SelfReported, std.json.encode(input), auto_now_ms())?
+                        g0_feedback = r.reason
+                        if sdlc_step(st.clone(), .GateFail) is .Accepted(ns) {
+                            st = ns
+                            ledger_put_story(cfg.story_id.clone(), title.clone(), cfg.request.clone(), cfg.pack.id.clone(), st.clone(), auto_now_ms())?
+                        }
+                    }
+                }
+            }
+            .Err(e) => {
+                log_line("story ${cfg.story_id}: G0 Discovery invalid JSON: ${e}")
+                ledger_record_refusal(cfg.story_id.clone(), "G0_Discovery", Refusal {
+                    reason: e.clone(),
+                    next_allowed: "Return valid fenced JSON for G0 discovery.",
+                }, auto_now_ms())?
+                g0_feedback = e
+                if sdlc_step(st.clone(), .GateFail) is .Accepted(ns) {
+                    st = ns
+                    ledger_put_story(cfg.story_id.clone(), title.clone(), cfg.request.clone(), cfg.pack.id.clone(), st.clone(), auto_now_ms())?
+                }
+            }
+        }
+    }
+
+    if st.stage != .ReuseAudit {
+        return AutoRunReport {
+            story_id: cfg.story_id.clone(),
+            final_stage: st.stage.name(),
+            reuse_verdict: "",
+            attempts: 0,
+            verify_failures: st.verify_failures,
+            review_rejections: st.review_rejections,
+            branch: "",
+            merged: false,
+            elapsed_ms: (std.sys.Clock.now() - t0) / 1_000_000,
+            summary: "Stopped at ${st.stage.name()} during G0 Discovery: ${g0_feedback}",
+        }
+    }
+
+    // 3. G1 Reuse Audit
+    let g1_feedback = ""
+    let g1_attempt: u64 = 0
+    while st.stage == .ReuseAudit {
+        g1_attempt += 1
+        log_line("story ${cfg.story_id}: G1 ReuseAudit attempt ${g1_attempt} (${cfg.factory_cfg.reuse_audit.cli})")
+        let prompt = build_reuse_audit_prompt(cfg.request.clone(), criteria_json.clone(), repo_files.clone(), cfg.pack.clone(), g1_feedback.clone())
+        let res = run_agent("reuse_audit", cfg.factory_cfg.reuse_audit.clone(), cfg.repo.clone(), prompt, cfg.story_id.clone(), g1_attempt)?
+        if res.exit_code != 0 {
+            let ref_obj = Refusal {
+                reason: "reuse_audit agent failed (exit=${res.exit_code}): ${one_line_pub(res.stderr)}",
+                next_allowed: "Retry G1 reuse audit.",
+            }
+            ledger_record_refusal(cfg.story_id.clone(), "G1_ReuseAudit", ref_obj.clone(), auto_now_ms())?
+            g1_feedback = ref_obj.reason
+            if sdlc_step(st.clone(), .GateFail) is .Accepted(ns) {
+                st = ns
+                ledger_put_story(cfg.story_id.clone(), title.clone(), cfg.request.clone(), cfg.pack.id.clone(), st.clone(), auto_now_ms())?
+            }
+            continue
+        }
+        match parse_reuse_audit_json(res.stdout.clone()) {
+            .Ok(input) => {
+                // Verify cited evidence_paths actually exist on disk!
+                let path_err = verify_evidence_paths(cfg.repo.clone(), input.evidence_paths.clone())?
+                if path_err is .Some(pe) {
+                    log_line("story ${cfg.story_id}: G1 ReuseAudit REFUSED: ${pe}")
+                    ledger_record_refusal(cfg.story_id.clone(), "G1_ReuseAudit", Refusal {
+                        reason: pe.clone(),
+                        next_allowed: "Cite only real existing repository paths in evidence_paths.",
+                    }, auto_now_ms())?
+                    g1_feedback = pe
+                    if sdlc_step(st.clone(), .GateFail) is .Accepted(ns) {
+                        st = ns
+                        ledger_put_story(cfg.story_id.clone(), title.clone(), cfg.request.clone(), cfg.pack.id.clone(), st.clone(), auto_now_ms())?
+                    }
+                    continue
+                }
+                match apply_reuse_audit(st.clone(), input.clone(), cfg.pack.clone()) {
+                    .Accepted(ns) => {
+                        st = ns
+                        reuse_verdict = input.verdict.name()
+                        reuse_json = std.json.encode(input)
+                        ledger_put_story(cfg.story_id.clone(), title.clone(), cfg.request.clone(), cfg.pack.id.clone(), st.clone(), auto_now_ms())?
+                        ledger_record_gate(cfg.story_id.clone(), "G1_ReuseAudit", true, .SelfReported, reuse_json.clone(), auto_now_ms())?
+                        log_line("story ${cfg.story_id}: G1 ReuseAudit PASSED (verdict=${reuse_verdict})")
+                    }
+                    .Refused(r) => {
+                        log_line("story ${cfg.story_id}: G1 ReuseAudit REFUSED: ${r.reason}")
+                        ledger_record_refusal(cfg.story_id.clone(), "G1_ReuseAudit", r.clone(), auto_now_ms())?
+                        g1_feedback = r.reason
+                        if sdlc_step(st.clone(), .GateFail) is .Accepted(ns) {
+                            st = ns
+                            ledger_put_story(cfg.story_id.clone(), title.clone(), cfg.request.clone(), cfg.pack.id.clone(), st.clone(), auto_now_ms())?
+                        }
+                    }
+                }
+            }
+            .Err(e) => {
+                log_line("story ${cfg.story_id}: G1 ReuseAudit invalid JSON: ${e}")
+                ledger_record_refusal(cfg.story_id.clone(), "G1_ReuseAudit", Refusal {
+                    reason: e.clone(),
+                    next_allowed: "Return valid fenced JSON for G1 reuse audit.",
+                }, auto_now_ms())?
+                g1_feedback = e
+                if sdlc_step(st.clone(), .GateFail) is .Accepted(ns) {
+                    st = ns
+                    ledger_put_story(cfg.story_id.clone(), title.clone(), cfg.request.clone(), cfg.pack.id.clone(), st.clone(), auto_now_ms())?
+                }
+            }
+        }
+    }
+
+    if st.stage != .Architecture {
+        return AutoRunReport {
+            story_id: cfg.story_id.clone(),
+            final_stage: st.stage.name(),
+            reuse_verdict,
+            attempts: 0,
+            verify_failures: st.verify_failures,
+            review_rejections: st.review_rejections,
+            branch: "",
+            merged: false,
+            elapsed_ms: (std.sys.Clock.now() - t0) / 1_000_000,
+            summary: "Stopped at ${st.stage.name()} during G1 ReuseAudit: ${g1_feedback}",
+        }
+    }
+
+    // 4. G2 Architecture
+    let g2_feedback = ""
+    let g2_attempt: u64 = 0
+    while st.stage == .Architecture {
+        g2_attempt += 1
+        log_line("story ${cfg.story_id}: G2 Architecture attempt ${g2_attempt} (${cfg.factory_cfg.architect.cli})")
+        let prompt = build_architecture_prompt(cfg.request.clone(), criteria_json.clone(), reuse_json.clone(), repo_files.clone(), cfg.pack.clone(), g2_feedback.clone())
+        let res = run_agent("architect", cfg.factory_cfg.architect.clone(), cfg.repo.clone(), prompt, cfg.story_id.clone(), g2_attempt)?
+        if res.exit_code != 0 {
+            let ref_obj = Refusal {
+                reason: "architect agent failed (exit=${res.exit_code}): ${one_line_pub(res.stderr)}",
+                next_allowed: "Retry G2 architecture.",
+            }
+            ledger_record_refusal(cfg.story_id.clone(), "G2_Architecture", ref_obj.clone(), auto_now_ms())?
+            g2_feedback = ref_obj.reason
+            if sdlc_step(st.clone(), .GateFail) is .Accepted(ns) {
+                st = ns
+                ledger_put_story(cfg.story_id.clone(), title.clone(), cfg.request.clone(), cfg.pack.id.clone(), st.clone(), auto_now_ms())?
+            }
+            continue
+        }
+        match parse_architecture_json(res.stdout.clone()) {
+            .Ok(input) => {
+                match apply_architecture(st.clone(), input.clone(), cfg.pack.clone()) {
+                    .Accepted(ns) => {
+                        st = ns
+                        arch_json = std.json.encode(input)
+                        ledger_put_story(cfg.story_id.clone(), title.clone(), cfg.request.clone(), cfg.pack.id.clone(), st.clone(), auto_now_ms())?
+                        ledger_record_gate(cfg.story_id.clone(), "G2_Architecture", true, .SelfReported, arch_json.clone(), auto_now_ms())?
+                        log_line("story ${cfg.story_id}: G2 Architecture PASSED")
+                    }
+                    .Refused(r) => {
+                        log_line("story ${cfg.story_id}: G2 Architecture REFUSED: ${r.reason}")
+                        ledger_record_refusal(cfg.story_id.clone(), "G2_Architecture", r.clone(), auto_now_ms())?
+                        g2_feedback = r.reason
+                        if sdlc_step(st.clone(), .GateFail) is .Accepted(ns) {
+                            st = ns
+                            ledger_put_story(cfg.story_id.clone(), title.clone(), cfg.request.clone(), cfg.pack.id.clone(), st.clone(), auto_now_ms())?
+                        }
+                    }
+                }
+            }
+            .Err(e) => {
+                log_line("story ${cfg.story_id}: G2 Architecture invalid JSON: ${e}")
+                ledger_record_refusal(cfg.story_id.clone(), "G2_Architecture", Refusal {
+                    reason: e.clone(),
+                    next_allowed: "Return valid fenced JSON for G2 architecture.",
+                }, auto_now_ms())?
+                g2_feedback = e
+                if sdlc_step(st.clone(), .GateFail) is .Accepted(ns) {
+                    st = ns
+                    ledger_put_story(cfg.story_id.clone(), title.clone(), cfg.request.clone(), cfg.pack.id.clone(), st.clone(), auto_now_ms())?
+                }
+            }
+        }
+    }
+
+    if st.stage != .PlanGate {
+        return AutoRunReport {
+            story_id: cfg.story_id.clone(),
+            final_stage: st.stage.name(),
+            reuse_verdict,
+            attempts: 0,
+            verify_failures: st.verify_failures,
+            review_rejections: st.review_rejections,
+            branch: "",
+            merged: false,
+            elapsed_ms: (std.sys.Clock.now() - t0) / 1_000_000,
+            summary: "Stopped at ${st.stage.name()} during G2 Architecture: ${g2_feedback}",
+        }
+    }
+
+    // 5. Plan Gate
+    if cfg.plan_mode == .Human {
+        log_line("story ${cfg.story_id}: PAUSED at PlanGate (human approval required)")
+        return AutoRunReport {
+            story_id: cfg.story_id.clone(),
+            final_stage: "PlanGate",
+            reuse_verdict,
+            attempts: 0,
+            verify_failures: st.verify_failures,
+            review_rejections: st.review_rejections,
+            branch: "",
+            merged: false,
+            elapsed_ms: (std.sys.Clock.now() - t0) / 1_000_000,
+            summary: "Paused at PlanGate. Operator must run: blood_factory approve --db <DB> --story-id ${cfg.story_id} --actor human --run-build",
+        }
+    }
+
+    match sdlc_step(st.clone(), .ApprovePlan(.Agent)) {
+        .Accepted(ns) => {
+            st = ns
+            ledger_put_story(cfg.story_id.clone(), title.clone(), cfg.request.clone(), cfg.pack.id.clone(), st.clone(), auto_now_ms())?
+            ledger_record_gate(cfg.story_id.clone(), "PlanGate", true, .SelfReported, "{\"actor\":\"agent\",\"mode\":\"auto\"}", auto_now_ms())?
+            log_line("story ${cfg.story_id}: PlanGate AUTO-APPROVED -> entering Build")
+        }
+        .Refused(r) => {
+            ledger_record_refusal(cfg.story_id.clone(), "PlanGate", r.clone(), auto_now_ms())?
+            return AutoRunReport {
+                story_id: cfg.story_id.clone(),
+                final_stage: st.stage.name(),
+                reuse_verdict,
+                attempts: 0,
+                verify_failures: st.verify_failures,
+                review_rejections: st.review_rejections,
+                branch: "",
+                merged: false,
+                elapsed_ms: (std.sys.Clock.now() - t0) / 1_000_000,
+                summary: "PlanGate refused: ${r.reason}",
+            }
+        }
+    }
+
+    // 6. Verified Build Loop
+    let out = run_story_build_loop(cfg.story_id.clone(), cfg.repo.clone(), test_cmd, cfg.factory_cfg.clone(), "", "")?
+    AutoRunReport {
+        story_id: cfg.story_id.clone(),
+        final_stage: out.final_stage,
+        reuse_verdict,
+        attempts: out.attempts,
+        verify_failures: out.verify_failures,
+        review_rejections: out.review_rejections,
+        branch: out.branch,
+        merged: out.merged,
+        elapsed_ms: (std.sys.Clock.now() - t0) / 1_000_000,
+        summary: out.summary,
+    }
+}
+
+pub struct ResumeOutcome {
+    pub refused: bool,
+    pub reason: str,
+    pub next_allowed: str,
+    pub stage: str,
+    pub build: BuildLoopOutcome,
+}
+
+priv fn resume_refusal(move reason: str, move next_allowed: str, move stage: str) -> ResumeOutcome {
+    ResumeOutcome {
+        refused: true,
+        reason,
+        next_allowed,
+        stage,
+        build: BuildLoopOutcome {
+            ok: false,
+            story_id: "",
+            final_stage: "",
+            attempts: 0,
+            verify_failures: 0,
+            review_rejections: 0,
+            branch: "",
+            merged: false,
+            summary: "",
+            elapsed_ms: 0,
+        },
+    }
+}
+
+/// CLI `resume`: re-run the verified build loop for a story left in Build (e.g. after a dirty-main
+/// refusal, or after `unblock` returned a Blocked story to Build). Applies the same guards as MCP
+/// `factory_build_start`: story must be PlanGate-approved Build, a repo must have been pinned before
+/// PlanGate, `repo` must be that pinned repo (no switch after approval), the pinned repo must exist,
+/// and the test command is resolved from the operator override, the stored command, or detection
+/// (never empty). The build loop itself enforces clean main and the pinned reviewed tree.
+pub fn resume_story_build(story_id: str, repo: str, test_cmd_override: str, factory_cfg: FactoryConfig) -> ResumeOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, sql.Db } fails { std.sys.IoError, sql.Error, FactoryError } {
+    ledger_init()?
+    if !is_valid_story_id(story_id.clone()) {
+        return resume_refusal("invalid story_id: must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", "Pass a valid --story-id.", "")
+    }
+    let row = match ledger_get_story(story_id.clone())? {
+        .Some(r) => r,
+        .None => return resume_refusal("story '${story_id}' not found", "Check --story-id and --db.", "NotFound"),
+    }
+    let st = row.to_state()
+    if st.stage != .Build || !st.plan_approved || !st.g0_passed || !st.g1_passed || !st.g2_passed {
+        let hint = if st.stage == .Blocked {
+            "A Blocked story must be unblocked by a human first (blood_factory unblock --db <DB> --story-id <ID> --actor human)."
+        } else if st.stage == .PlanGate {
+            "Approve the plan first (blood_factory approve --db <DB> --story-id <ID> --actor human)."
+        } else {
+            st.next_allowed_hint()
+        }
+        return resume_refusal("cannot resume build: story is in stage ${st.stage.name()} (requires PlanGate-approved Build stage)", hint, st.stage.name())
+    }
+    let meta = ledger_get_story_meta(row.id.clone())?
+    let stored_repo = match meta.clone() {
+        .Some(m) => std.text.trim(m.repo_path),
+        .None => "",
+    }
+    if stored_repo.len() == 0 {
+        return resume_refusal("story has no repo_path pinned before PlanGate; refusing to choose a repository after approval", "Create a new story with --repo set at run.", st.stage.name())
+    }
+    let req = std.text.trim(repo)
+    if req.len() == 0 {
+        return resume_refusal("--repo is required", "Pass --repo <pinned repo path>.", st.stage.name())
+    }
+    if !same_repo_path(req.clone(), stored_repo.clone()) {
+        return resume_refusal("repo_path mismatch: story is pinned to '${stored_repo}', cannot switch to '${req}'", "Pass the pinned repo '${stored_repo}'.", st.stage.name())
+    }
+    let pinned = canonical_path(stored_repo.clone())
+    if !fs_exists(pinned.clone()) {
+        return resume_refusal("pinned repo_path '${stored_repo}' does not exist", "Restore the pinned repository path.", st.stage.name())
+    }
+    let stored_tc = match meta {
+        .Some(m) => std.text.trim(m.test_cmd),
+        .None => "",
+    }
+    let resolved_tc: str = if std.text.trim(test_cmd_override.clone()).len() > 0 {
+        std.text.trim(test_cmd_override)
+    } else if stored_tc.len() > 0 {
+        stored_tc
+    } else {
+        detect_test_cmd(pinned.clone())?
+    }
+    if std.text.trim(resolved_tc.clone()).len() == 0 {
+        return resume_refusal("test_cmd cannot be empty: refusing to run an empty test gate", "Pass --test-cmd or store a test command for the story.", st.stage.name())
+    }
+    let out = run_story_build_loop(row.id.clone(), pinned, resolved_tc, factory_cfg, "", "")?
+    ResumeOutcome { refused: false, reason: "", next_allowed: "", stage: out.final_stage.clone(), build: out }
+}
+
+priv fn log_plan_mode(story_id: str, mode: PlanGateMode, flag: str) needs { std.sys.Stdio } {
+    let src = if std.text.trim(flag).len() == 0 { "pack policy.plan_gate_mode" } else { "--plan-gate" }
+    std.sys.Stdio.eprintln("[factory] story ${story_id}: PlanGate mode ${mode.name()} (from ${src})")
+}

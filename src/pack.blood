@@ -1,0 +1,214 @@
+/// Methodology packs: TOML-configured gate checklists, plan-gate policy, and failure limits.
+namespace blood_factory
+
+@derive(std.Eq, std.Hash, std.Json)
+pub enum PlanGateMode {
+    Human,
+    Auto,
+}
+
+pub fn PlanGateMode.name(m: PlanGateMode) -> str {
+    match m {
+        .Human => "human",
+        .Auto => "auto",
+    }
+}
+
+pub fn PlanGateMode.from_str(s: str) -> Option<PlanGateMode> {
+    let lower = std.text.trim(s).lower()
+    if lower == "human" { .Some(.Human) }
+    else if lower == "auto" { .Some(.Auto) }
+    else { .None }
+}
+
+@derive(std.Eq, std.Json)
+pub struct ChecklistItem {
+    pub id: str,
+    pub text: str,
+    pub required: bool,
+}
+
+@derive(std.Eq, std.Json)
+pub struct ChecklistAnswer {
+    pub id: str,
+    pub answer: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct GateSpec {
+    pub id: str,
+    pub items: Vec<ChecklistItem>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct MethodologyPack {
+    pub id: str,
+    pub version: str,
+    pub name: str,
+    pub plan_gate_mode: PlanGateMode,
+    pub max_verify_failures: u64,
+    pub max_review_rejections: u64,
+    pub discovery: GateSpec,
+    pub reuse_audit: GateSpec,
+    pub architecture: GateSpec,
+}
+
+pub struct PackError {
+    pub msg: str,
+}
+
+priv fn parse_gate_items(gates_tbl: toml.Value, gate_key: str) -> Vec<ChecklistItem> fails { PackError } {
+    let gate_val = match gates_tbl.get_table(gate_key) {
+        .Some(t) => t,
+        .None => fail PackError { msg: "missing [gates.${gate_key}] table" },
+    }
+    let arr = match gate_val.get_array("items") {
+        .Some(a) => a,
+        .None => fail PackError { msg: "missing [[gates.${gate_key}.items]] array" },
+    }
+    let out: Vec<ChecklistItem> = []
+    for item in arr {
+        let id = match item.get_str("id") {
+            .Some(v) => v,
+            .None => fail PackError { msg: "gate ${gate_key}: checklist item missing string 'id'" },
+        }
+        let text = match item.get_str("text") {
+            .Some(v) => v,
+            .None => fail PackError { msg: "gate ${gate_key}: checklist item '${id}' missing string 'text'" },
+        }
+        let required = item.get_bool("required") ?? true
+        if std.text.trim(id).len() == 0 {
+            fail PackError { msg: "gate ${gate_key}: checklist item id cannot be empty" }
+        }
+        out.push(ChecklistItem { id, text, required })
+    }
+    out
+}
+
+pub fn load_pack_from_str(text: str) -> MethodologyPack fails { PackError } {
+    let doc = match try toml.parse(text) {
+        .Ok(v) => v,
+        .Err(e) => fail PackError { msg: "invalid TOML at line ${e.line} col ${e.col}: ${e.msg}" },
+    }
+    let pack_tbl = match doc.get_table("pack") {
+        .Some(t) => t,
+        .None => fail PackError { msg: "missing [pack] table" },
+    }
+    let id = match pack_tbl.get_str("id") {
+        .Some(v) => v,
+        .None => fail PackError { msg: "missing pack.id" },
+    }
+    let version = match pack_tbl.get_str("version") {
+        .Some(v) => v,
+        .None => fail PackError { msg: "missing pack.version" },
+    }
+    let name = pack_tbl.get_str("name") ?? id.clone()
+
+    let policy_tbl = match doc.get_table("policy") {
+        .Some(t) => t,
+        .None => fail PackError { msg: "missing [policy] table" },
+    }
+    let mode_str = policy_tbl.get_str("plan_gate_mode") ?? "human"
+    let plan_gate_mode = match PlanGateMode.from_str(mode_str) {
+        .Some(m) => m,
+        .None => fail PackError { msg: "policy.plan_gate_mode must be 'human' or 'auto', got '${mode_str}'" },
+    }
+    let mv_i = policy_tbl.get_int("max_verify_failures") ?? 3
+    let mr_i = policy_tbl.get_int("max_review_rejections") ?? 3
+    if mv_i < 1 || mv_i > 10 {
+        fail PackError { msg: "policy.max_verify_failures must be between 1 and 10" }
+    }
+    if mr_i < 1 || mr_i > 10 {
+        fail PackError { msg: "policy.max_review_rejections must be between 1 and 10" }
+    }
+
+    let gates_tbl = match doc.get_table("gates") {
+        .Some(t) => t,
+        .None => fail PackError { msg: "missing [gates] table" },
+    }
+    let discovery_items = parse_gate_items(gates_tbl.clone(), "discovery")?
+    let reuse_items = parse_gate_items(gates_tbl.clone(), "reuse_audit")?
+    let arch_items = parse_gate_items(gates_tbl, "architecture")?
+
+    MethodologyPack {
+        id,
+        version,
+        name,
+        plan_gate_mode,
+        max_verify_failures: mv_i.to_u64(),
+        max_review_rejections: mr_i.to_u64(),
+        discovery: GateSpec { id: "G0_Discovery", items: discovery_items },
+        reuse_audit: GateSpec { id: "G1_ReuseAudit", items: reuse_items },
+        architecture: GateSpec { id: "G2_Architecture", items: arch_items },
+    }
+}
+
+pub fn load_pack_from_file(path: str) -> MethodologyPack needs { std.sys.Fs } fails { PackError, std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    load_pack_from_str(text)?
+}
+
+pub fn default_pack() -> MethodologyPack {
+    MethodologyPack {
+        id: "default-sdlc",
+        version: "1.0.0",
+        name: "Default Engineering SDLC Pack",
+        plan_gate_mode: .Human,
+        max_verify_failures: 3,
+        max_review_rejections: 3,
+        discovery: GateSpec {
+            id: "G0_Discovery",
+            items: [
+                ChecklistItem { id: "ac_testable", text: "Every acceptance criterion can be checked by an automated test or concrete observation.", required: true },
+                ChecklistItem { id: "scope_boundaries", text: "Out-of-scope behavior and explicit non-goals are documented.", required: true },
+                ChecklistItem { id: "edge_cases", text: "Primary failure modes and boundary inputs are identified.", required: false },
+            ],
+        },
+        reuse_audit: GateSpec {
+            id: "G1_ReuseAudit",
+            items: [
+                ChecklistItem { id: "repo_searched", text: "Existing modules, libraries, and utilities in the repository were searched before proposing new code.", required: true },
+                ChecklistItem { id: "verdict_backed", text: "The reuse, extend, or build_new verdict cites concrete file paths or explains why no existing component fits.", required: true },
+            ],
+        },
+        architecture: GateSpec {
+            id: "G2_Architecture",
+            items: [
+                ChecklistItem { id: "alternatives_compared", text: "At least one alternative design was evaluated alongside the chosen approach.", required: true },
+                ChecklistItem { id: "tests_named", text: "Concrete verification checks or test cases are named in the task plan.", required: true },
+                ChecklistItem { id: "rollback_considered", text: "Rollback, feature-flag, or safe-disable behavior is considered for risky changes.", required: true },
+            ],
+        },
+    }
+}
+
+/// Validates that every required checklist item has a non-empty answer.
+/// A missing or blank check never counts as a pass.
+pub fn validate_checklist(spec: GateSpec, answers: Vec<ChecklistAnswer>) -> Option<str> {
+    let missing: Vec<str> = []
+    for item in spec.items {
+        if !item.required { continue }
+        let answered = false
+        for a in answers {
+            if a.id == item.id && std.text.trim(a.answer).len() > 0 {
+                answered = true
+                break
+            }
+        }
+        if !answered {
+            missing.push(item.id.clone())
+        }
+    }
+    if missing.len() == 0 {
+        .None
+    } else {
+        let joined = ""
+        let first = true
+        for m in missing {
+            if !first { joined.push(", ") }
+            joined.push(m)
+            first = false
+        }
+        .Some("missing required ${spec.id} checklist item(s): ${joined}")
+    }
+}

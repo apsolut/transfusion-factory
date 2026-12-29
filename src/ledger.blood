@@ -1,0 +1,491 @@
+/// SQLite job + SDLC ledger: tasks, transitions, outputs, stories, gate results, append-only decisions, and refusals.
+/// Runs against whichever `sql.sqlite` layer is provided: `Memory` in tests, `Open(path)` in the CLI / MCP server.
+namespace blood_factory
+
+@derive(sql.Row, Show, std.Json)
+pub struct TaskRow {
+    pub id: str,
+    pub phase: str,
+    pub attempts: i64,
+    pub retries: i64,
+    pub max_retries: i64,
+    pub gate_passed: i64,
+    pub review_approved: i64,
+    pub worktree_locked: i64,
+    pub worktree_path: str,
+}
+
+@derive(sql.Row, Show, std.Json)
+pub struct TransitionRow {
+    pub seq: i64,
+    pub task_id: str,
+    pub from_phase: str,
+    pub event: str,
+    pub to_phase: str,
+    pub retries: i64,
+    pub at_ms: i64,
+}
+
+@derive(sql.Row, Show, std.Json)
+pub struct OutputRow {
+    pub seq: i64,
+    pub task_id: str,
+    pub attempt: i64,
+    pub kind: str,
+    pub exit_code: i64,
+    pub stdout: str,
+    pub stderr: str,
+    pub elapsed_ms: i64,
+}
+
+@derive(sql.Row, Show, std.Json)
+pub struct StoryRow {
+    pub id: str,
+    pub title: str,
+    pub description: str,
+    pub pack_id: str,
+    pub stage: str,
+    pub resume_stage: str,
+    pub plan_mode: str,
+    pub g0_passed: i64,
+    pub g1_passed: i64,
+    pub g2_passed: i64,
+    pub plan_approved: i64,
+    pub approved_by_agent: i64,
+    pub build_done: i64,
+    pub verify_failures: i64,
+    pub review_rejections: i64,
+    pub max_failures: i64,
+    pub max_review_rejections: i64,
+    pub decision_flagged: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+pub fn StoryRow.to_state(r: StoryRow) -> StoryState {
+    StoryState {
+        stage: Stage.from_str(r.stage) ?? .Intake,
+        resume_stage: Stage.from_str(r.resume_stage) ?? .Intake,
+        plan_mode: PlanGateMode.from_str(r.plan_mode) ?? .Human,
+        g0_passed: r.g0_passed != 0,
+        g1_passed: r.g1_passed != 0,
+        g2_passed: r.g2_passed != 0,
+        plan_approved: r.plan_approved != 0,
+        approved_by_agent: r.approved_by_agent != 0,
+        build_done: r.build_done != 0,
+        verify_failures: r.verify_failures.to_u64(),
+        review_rejections: r.review_rejections.to_u64(),
+        max_verify_failures: r.max_failures.to_u64(),
+        max_review_rejections: r.max_review_rejections.to_u64(),
+        decision_flagged: r.decision_flagged != 0,
+    }
+}
+
+@derive(sql.Row, Show, std.Json)
+pub struct GateResultRow {
+    pub seq: i64,
+    pub story_id: str,
+    pub gate: str,
+    pub passed: i64,
+    pub evidence_kind: str,
+    pub payload_json: str,
+    pub at_ms: i64,
+}
+
+@derive(sql.Row, Show, std.Json)
+pub struct DecisionRow {
+    pub seq: i64,
+    pub decision_id: str,
+    pub supersedes: str,
+    pub title: str,
+    pub choice: str,
+    pub fallback: str,
+    pub affected_story_ids: str,
+    pub at_ms: i64,
+}
+
+@derive(sql.Row, Show, std.Json)
+pub struct RefusalRow {
+    pub seq: i64,
+    pub story_id: str,
+    pub action: str,
+    pub reason: str,
+    pub next_allowed: str,
+    pub at_ms: i64,
+}
+
+pub fn ledger_init() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("
+        CREATE TABLE IF NOT EXISTS tasks (
+            id TEXT PRIMARY KEY,
+            phase TEXT NOT NULL,
+            attempts INTEGER NOT NULL,
+            retries INTEGER NOT NULL,
+            max_retries INTEGER NOT NULL,
+            gate_passed INTEGER NOT NULL,
+            review_approved INTEGER NOT NULL,
+            worktree_locked INTEGER NOT NULL,
+            worktree_path TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS transitions (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            from_phase TEXT NOT NULL,
+            event TEXT NOT NULL,
+            to_phase TEXT NOT NULL,
+            retries INTEGER NOT NULL,
+            at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS outputs (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            attempt INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            exit_code INTEGER NOT NULL,
+            stdout TEXT NOT NULL,
+            stderr TEXT NOT NULL,
+            elapsed_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS stories (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            pack_id TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            resume_stage TEXT NOT NULL,
+            plan_mode TEXT NOT NULL,
+            g0_passed INTEGER NOT NULL,
+            g1_passed INTEGER NOT NULL,
+            g2_passed INTEGER NOT NULL,
+            plan_approved INTEGER NOT NULL,
+            approved_by_agent INTEGER NOT NULL,
+            build_done INTEGER NOT NULL,
+            verify_failures INTEGER NOT NULL,
+            review_rejections INTEGER NOT NULL,
+            max_failures INTEGER NOT NULL,
+            max_review_rejections INTEGER NOT NULL DEFAULT 3,
+            decision_flagged INTEGER NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS gate_results (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            story_id TEXT NOT NULL,
+            gate TEXT NOT NULL,
+            passed INTEGER NOT NULL,
+            evidence_kind TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS decisions (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            decision_id TEXT NOT NULL,
+            supersedes TEXT NOT NULL,
+            title TEXT NOT NULL,
+            choice TEXT NOT NULL,
+            fallback TEXT NOT NULL,
+            affected_story_ids TEXT NOT NULL,
+            at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS refusals (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            story_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            next_allowed TEXT NOT NULL,
+            at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS story_packs (
+            story_id TEXT PRIMARY KEY,
+            pack_id TEXT NOT NULL,
+            pack_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS story_meta (
+            story_id TEXT PRIMARY KEY,
+            repo_path TEXT NOT NULL,
+            test_cmd TEXT NOT NULL,
+            branch_name TEXT NOT NULL
+        );
+    ")?
+    // Migration: older ledgers (trials 1-4) predate stories.max_review_rejections.
+    let cols = sql.query_as<TableColumnRow>("PRAGMA table_info(stories)", [])?
+    let has_mrr = false
+    for c in cols {
+        if c.name == "max_review_rejections" { has_mrr = true }
+    }
+    if !has_mrr {
+        let _ = sql.exec("ALTER TABLE stories ADD COLUMN max_review_rejections INTEGER NOT NULL DEFAULT 3", [])?
+    }
+}
+
+@derive(sql.Row)
+pub struct TableColumnRow {
+    pub name: str,
+}
+
+pub fn bool_int(b: bool) -> i64 {
+    if b { 1 } else { 0 }
+}
+
+pub fn ledger_put_task(id: str, s: TaskState, attempts: u64, worktree_path: str) needs { sql.Db } fails { sql.Error } {
+    let phase = s.phase.name()
+    let retries = s.retries.to_i64()
+    let max_retries = s.max_retries.to_i64()
+    let gate = bool_int(s.gate_passed)
+    let review = bool_int(s.review_approved)
+    let locked = bool_int(s.worktree_locked)
+    let att = attempts.to_i64()
+    let _ = sql"INSERT INTO tasks(id, phase, attempts, retries, max_retries, gate_passed, review_approved, worktree_locked, worktree_path)
+        VALUES($id, $phase, $att, $retries, $max_retries, $gate, $review, $locked, $worktree_path)
+        ON CONFLICT(id) DO UPDATE SET phase = $phase, attempts = $att, retries = $retries,
+            gate_passed = $gate, review_approved = $review, worktree_locked = $locked, worktree_path = $worktree_path".exec()?
+}
+
+pub fn ledger_transition(task_id: str, from: Phase, event: Event, to: TaskState, at_ms: u64) needs { sql.Db } fails { sql.Error } {
+    let f = from.name()
+    let e = event.name()
+    let t = to.phase.name()
+    let r = to.retries.to_i64()
+    let at = at_ms.to_i64()
+    let _ = sql"INSERT INTO transitions(task_id, from_phase, event, to_phase, retries, at_ms)
+        VALUES($task_id, $f, $e, $t, $r, $at)".exec()?
+}
+
+pub fn ledger_output(task_id: str, attempt: u64, kind: str, exit_code: i64, stdout: str, stderr: str, elapsed_ms: u64) needs { sql.Db } fails { sql.Error } {
+    let att = attempt.to_i64()
+    let el = elapsed_ms.to_i64()
+    let _ = sql"INSERT INTO outputs(task_id, attempt, kind, exit_code, stdout, stderr, elapsed_ms)
+        VALUES($task_id, $att, $kind, $exit_code, $stdout, $stderr, $el)".exec()?
+}
+
+pub fn ledger_tasks() -> Vec<TaskRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, phase, attempts, retries, max_retries, gate_passed, review_approved, worktree_locked, worktree_path FROM tasks ORDER BY id".query_as<TaskRow>()?
+}
+
+pub fn ledger_transitions() -> Vec<TransitionRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT seq, task_id, from_phase, event, to_phase, retries, at_ms FROM transitions ORDER BY seq".query_as<TransitionRow>()?
+}
+
+pub fn ledger_outputs() -> Vec<OutputRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT seq, task_id, attempt, kind, exit_code, stdout, stderr, elapsed_ms FROM outputs ORDER BY seq".query_as<OutputRow>()?
+}
+
+// ============================================================================
+// SDLC Ledger: stories, gate_results, append-only decisions, refusals
+// ============================================================================
+
+pub fn ledger_put_story(id: str, title: str, description: str, pack_id: str, s: StoryState, now_ms: u64) needs { sql.Db } fails { sql.Error } {
+    let stage = s.stage.name()
+    let resume = s.resume_stage.name()
+    let mode = s.plan_mode.name()
+    let g0 = bool_int(s.g0_passed)
+    let g1 = bool_int(s.g1_passed)
+    let g2 = bool_int(s.g2_passed)
+    let pa = bool_int(s.plan_approved)
+    let aba = bool_int(s.approved_by_agent)
+    let bd = bool_int(s.build_done)
+    let vf = s.verify_failures.to_i64()
+    let rr = s.review_rejections.to_i64()
+    let mf = s.max_verify_failures.to_i64()
+    let mrr = s.max_review_rejections.to_i64()
+    let df = bool_int(s.decision_flagged)
+    let ts = now_ms.to_i64()
+    let _ = sql"INSERT INTO stories(
+            id, title, description, pack_id, stage, resume_stage, plan_mode,
+            g0_passed, g1_passed, g2_passed, plan_approved, approved_by_agent, build_done,
+            verify_failures, review_rejections, max_failures, max_review_rejections, decision_flagged, created_at_ms, updated_at_ms
+        ) VALUES(
+            $id, $title, $description, $pack_id, $stage, $resume, $mode,
+            $g0, $g1, $g2, $pa, $aba, $bd,
+            $vf, $rr, $mf, $mrr, $df, $ts, $ts
+        ) ON CONFLICT(id) DO UPDATE SET
+            title = $title, description = $description, pack_id = $pack_id,
+            stage = $stage, resume_stage = $resume, plan_mode = $mode,
+            g0_passed = $g0, g1_passed = $g1, g2_passed = $g2,
+            plan_approved = $pa, approved_by_agent = $aba, build_done = $bd,
+            verify_failures = $vf, review_rejections = $rr, max_failures = $mf, max_review_rejections = $mrr,
+            decision_flagged = $df, updated_at_ms = $ts".exec()?
+}
+
+pub fn ledger_get_story(id: str) -> Option<StoryRow> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, title, description, pack_id, stage, resume_stage, plan_mode,
+        g0_passed, g1_passed, g2_passed, plan_approved, approved_by_agent, build_done,
+        verify_failures, review_rejections, max_failures, max_review_rejections, decision_flagged, created_at_ms, updated_at_ms
+        FROM stories WHERE id = $id".query_as<StoryRow>()?
+    if rows.len() > 0 { .Some(rows[0].clone()) } else { .None }
+}
+
+pub fn ledger_record_gate(story_id: str, gate: str, passed: bool, evidence: EvidenceKind, payload_json: str, at_ms: u64) needs { sql.Db } fails { sql.Error } {
+    let p = bool_int(passed)
+    let ev = evidence.name()
+    let ts = at_ms.to_i64()
+    let _ = sql"INSERT INTO gate_results(story_id, gate, passed, evidence_kind, payload_json, at_ms)
+        VALUES($story_id, $gate, $p, $ev, $payload_json, $ts)".exec()?
+}
+
+pub fn ledger_gate_results(story_id: str) -> Vec<GateResultRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT seq, story_id, gate, passed, evidence_kind, payload_json, at_ms
+        FROM gate_results WHERE story_id = $story_id ORDER BY seq".query_as<GateResultRow>()?
+}
+
+pub fn ledger_decisions() -> Vec<DecisionRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT seq, decision_id, supersedes, title, choice, fallback, affected_story_ids, at_ms
+        FROM decisions ORDER BY seq".query_as<DecisionRow>()?
+}
+
+priv fn join_csv(xs: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for x in xs {
+        let t = std.text.trim(x)
+        if t.len() == 0 { continue }
+        if !first { out.push(",") }
+        out.push(t)
+        first = false
+    }
+    out
+}
+
+priv fn split_csv(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split(s, ",") {
+        let t = std.text.trim(part)
+        if t.len() > 0 { out.push(t) }
+    }
+    out
+}
+
+/// Appends a new D-n decision row (never mutates existing rows).
+/// If `supersedes` is non-empty, also flags stories linked to the superseded decision.
+pub fn ledger_add_decision(title: str, choice: str, fallback: str, supersedes: str, affected: Vec<str>, at_ms: u64) -> (DecisionRow, Vec<str>) needs { sql.Db } fails { sql.Error } {
+    let existing = ledger_decisions()?
+    let next_num = existing.len() + 1
+    let decision_id = "D-${next_num}"
+    let all_affected: Vec<str> = []
+    for id in affected {
+        let t = std.text.trim(id)
+        if t.len() > 0 { all_affected.push(t) }
+    }
+    if std.text.trim(supersedes).len() > 0 {
+        for d in existing {
+            if d.decision_id == supersedes {
+                for sid in split_csv(d.affected_story_ids) {
+                    let seen = false
+                    for cur in all_affected {
+                        if cur == sid { seen = true; break }
+                    }
+                    if !seen { all_affected.push(sid.clone()) }
+                }
+            }
+        }
+    }
+    let csv = join_csv(all_affected.clone())
+    let ts = at_ms.to_i64()
+    let _ = sql"INSERT INTO decisions(decision_id, supersedes, title, choice, fallback, affected_story_ids, at_ms)
+        VALUES($decision_id, $supersedes, $title, $choice, $fallback, $csv, $ts)".exec()?
+
+    // Flag every affected story when a decision changes (supersedes an earlier D-n) or names affected stories.
+    let flagged: Vec<str> = []
+    if std.text.trim(supersedes).len() > 0 {
+        for sid in all_affected {
+            if ledger_get_story(sid.clone())? is .Some(_) {
+                let _ = sql"UPDATE stories SET decision_flagged = 1, updated_at_ms = $ts WHERE id = $sid".exec()?
+                flagged.push(sid.clone())
+            }
+        }
+    }
+    let rows = ledger_decisions()?
+    let last = rows[rows.len() - 1].clone()
+    (last, flagged)
+}
+
+pub fn ledger_record_refusal(story_id: str, action: str, r: Refusal, at_ms: u64) needs { sql.Db } fails { sql.Error } {
+    let ts = at_ms.to_i64()
+    let reason = r.reason.clone()
+    let next_allowed = r.next_allowed.clone()
+    let _ = sql"INSERT INTO refusals(story_id, action, reason, next_allowed, at_ms)
+        VALUES($story_id, $action, $reason, $next_allowed, $ts)".exec()?
+}
+
+pub fn ledger_refusals(story_id: str) -> Vec<RefusalRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT seq, story_id, action, reason, next_allowed, at_ms
+        FROM refusals WHERE story_id = $story_id ORDER BY seq".query_as<RefusalRow>()?
+}
+
+@derive(sql.Row, Show, std.Json)
+pub struct StoryPackRow {
+    pub story_id: str,
+    pub pack_id: str,
+    pub pack_json: str,
+}
+
+@derive(sql.Row, Show, std.Json)
+pub struct StoryMetaRow {
+    pub story_id: str,
+    pub repo_path: str,
+    pub test_cmd: str,
+    pub branch_name: str,
+}
+
+pub fn ledger_pin_pack(story_id: str, pack: MethodologyPack) needs { sql.Db } fails { sql.Error } {
+    let pid = pack.id.clone()
+    let pjson = std.json.encode(pack)
+    let _ = sql"INSERT INTO story_packs(story_id, pack_id, pack_json)
+        VALUES($story_id, $pid, $pjson)
+        ON CONFLICT(story_id) DO UPDATE SET pack_id = $pid, pack_json = $pjson".exec()?
+}
+
+pub fn ledger_get_pinned_pack(story_id: str) -> Option<MethodologyPack> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT story_id, pack_id, pack_json FROM story_packs WHERE story_id = $story_id".query_as<StoryPackRow>()?
+    if rows.len() == 0 { return .None }
+    try {
+        .Some(std.json.decode<MethodologyPack>(rows[0].pack_json)?)
+    } catch {
+        std.json.Bad => .None,
+    }
+}
+
+pub fn ledger_put_story_meta(story_id: str, repo_path: str, test_cmd: str, branch_name: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO story_meta(story_id, repo_path, test_cmd, branch_name)
+        VALUES($story_id, $repo_path, $test_cmd, $branch_name)
+        ON CONFLICT(story_id) DO UPDATE SET repo_path = $repo_path, test_cmd = $test_cmd, branch_name = $branch_name".exec()?
+}
+
+pub fn ledger_get_story_meta(story_id: str) -> Option<StoryMetaRow> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT story_id, repo_path, test_cmd, branch_name FROM story_meta WHERE story_id = $story_id".query_as<StoryMetaRow>()?
+    if rows.len() > 0 { .Some(rows[0].clone()) } else { .None }
+}
+
+pub fn ledger_list_stories() -> Vec<StoryRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, title, description, pack_id, stage, resume_stage, plan_mode,
+        g0_passed, g1_passed, g2_passed, plan_approved, approved_by_agent, build_done,
+        verify_failures, review_rejections, max_failures, max_review_rejections, decision_flagged, created_at_ms, updated_at_ms
+        FROM stories ORDER BY created_at_ms, id".query_as<StoryRow>()?
+}
+
+/// Returns true iff this story has at least one passing Computed TEST_GATE record in gate_results.
+pub fn ledger_has_computed_test_pass(story_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let rows = ledger_gate_results(story_id)?
+    for r in rows {
+        if r.gate == "TEST_GATE" && r.passed != 0 && r.evidence_kind == "computed" {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff this story has a passing Computed MERGED_TEST_GATE record in gate_results.
+/// True iff the LATEST Computed MERGED_TEST_GATE row for this story passed (a later failing or
+/// invalidating row, e.g. after a rollback, supersedes an earlier pass).
+pub fn ledger_has_computed_merged_pass(story_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let rows = ledger_gate_results(story_id)?
+    let found = false
+    let latest_passed = false
+    for r in rows {
+        if r.gate == "MERGED_TEST_GATE" && r.evidence_kind == "computed" {
+            found = true
+            latest_passed = r.passed != 0
+        }
+    }
+    found && latest_passed
+}

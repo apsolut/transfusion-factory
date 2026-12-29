@@ -1,0 +1,365 @@
+
+/// Round-5 tests: CLI resume guards, ledger-safe rollback, concurrent-edit detection during the
+/// merged test gate, pack plan_gate_mode for `run`, path canonicalization, and untracked test junk.
+namespace blood_factory
+
+priv fn r5_repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    guard_init_repo(dir)?
+}
+
+test "r5 ledger rollback: staged-but-uncommitted ledger and its wal/shm survive rollback_main" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-r5-ledger")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        r5_repo(repo.clone())?
+        let db = "${repo}/.blood-factory.db"
+        provide { sql.sqlite.Open(db.clone(), .{}) } {
+            ledger_init()?
+            seed_build_story("G-LEDGER", repo.clone(), "true")?
+            let _ = sh(repo.clone(), "git add -f .blood-factory.db .blood-factory.db-wal .blood-factory.db-shm 2>/dev/null")?
+            assert std.text.contains(sh_out(repo.clone(), "git diff --cached --name-only")?, ".blood-factory.db")
+            let before = sh_out(repo.clone(), "git rev-parse HEAD")?
+            let _ = sh(repo.clone(), "git checkout -q -b factory/X && echo f > f.txt && git add f.txt && git commit -qm f && git checkout -q main && git merge -q --no-ff factory/X -m 'Merge factory/X'")?
+            assert sh_out(repo.clone(), "git rev-parse HEAD")? != before
+            let note = rollback_main(repo.clone(), before.clone())
+            assert std.text.contains(note, "HEAD verified")
+            assert sh_out(repo.clone(), "git rev-parse HEAD")? == before
+            assert sh(repo.clone(), "test -f .blood-factory.db")? == 0
+            let assert .Some(row) = ledger_get_story("G-LEDGER")?
+            assert row.stage == "Build"
+        }
+        assert sh_out(repo.clone(), "python3 -c 'import sqlite3;print(sqlite3.connect(\".blood-factory.db\").execute(\"select stage from stories where id=\\\"G-LEDGER\\\"\").fetchone()[0])'")? == "Build"
+    }
+}
+
+test "r5 ledger rollback: ledger committed in an earlier commit is not reverted to its old content" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-r5-ledger2")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        r5_repo(repo.clone())?
+        let db = "${repo}/.blood-factory.db"
+        provide { sql.sqlite.Open(db.clone(), .{}) } {
+            ledger_init()?
+            seed_build_story("G-LEDGER2", repo.clone(), "true")?
+            let _ = sh(repo.clone(), "git add -f .blood-factory.db && git commit -qm ledger")?
+            let before = sh_out(repo.clone(), "git rev-parse HEAD")?
+            // ledger changes after that commit
+            seed_build_story("G-LEDGER2-B", repo.clone(), "true")?
+            let _ = sh(repo.clone(), "git checkout -q -b factory/Y && echo f > f.txt && git add f.txt && git commit -qm f && git checkout -q main && git merge -q --no-ff factory/Y -m 'Merge factory/Y'")?
+            let note = rollback_main(repo.clone(), before.clone())
+            assert std.text.contains(note, "HEAD verified")
+            let assert .Some(row) = ledger_get_story("G-LEDGER2-B")?
+            assert row.stage == "Build"
+        }
+    }
+}
+
+test "r5 concurrent edits: guarded rollback keeps edits made to main during the merged test gate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-r5-concurrent")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        r5_repo(repo.clone())?
+        let before = sh_out(repo.clone(), "git rev-parse HEAD")?
+        provide { sql.sqlite.Memory } {
+            ledger_init()?
+            seed_build_story("G-CONC", repo.clone(), "true")?
+            // On merged main only (HEAD is a merge commit), simulate a user edit to a tracked file and fail the gate.
+            let tc = "if git log -1 --pretty=%s | grep -q '^Merge '; then echo user-edit-during-gate >> base.txt; exit 1; fi; grep -q feature base.txt"
+            let out = run_story_build_loop("G-CONC", repo.clone(), tc, default_factory_config(), "echo feature >> base.txt", "true")?
+            assert !out.merged
+            assert std.text.contains(out.summary, "merged test gate failed")
+            assert std.text.contains(out.summary, "rollback NOT performed")
+            assert std.text.contains(sh_out(repo.clone(), "cat base.txt")?, "user-edit-during-gate")
+            assert sh_out(repo.clone(), "git rev-parse HEAD")? != before
+            assert out.final_stage == "Failed"
+        }
+    }
+}
+
+test "r5 concurrent edits: without concurrent edits a failed merged gate still rolls back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-r5-norace")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        r5_repo(repo.clone())?
+        let before = sh_out(repo.clone(), "git rev-parse HEAD")?
+        provide { sql.sqlite.Memory } {
+            ledger_init()?
+            seed_build_story("G-NORACE", repo.clone(), "true")?
+            let tc = "if git log -1 --pretty=%s | grep -q '^Merge '; then mkdir -p __pycache__; echo x > __pycache__/m.pyc; exit 1; fi; grep -q feature base.txt"
+            let out = run_story_build_loop("G-NORACE", repo.clone(), tc, default_factory_config(), "echo feature >> base.txt", "true")?
+            assert !out.merged
+            assert std.text.contains(out.summary, "HEAD verified")
+            assert sh_out(repo.clone(), "git rev-parse HEAD")? == before
+        }
+    }
+}
+
+test "r5 junk: untracked __pycache__ and ignored files do not make main dirty; tracked edits still do" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-r5-junk")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        r5_repo(repo.clone())?
+        let _ = sh(repo.clone(), "mkdir -p pkg/__pycache__ && echo x > pkg/__pycache__/a.cpython-312.pyc && echo x > stray.pyc && mkdir .pytest_cache && echo x > .pytest_cache/v")?
+        let (c1, d1) = main_tree_clean(repo.clone())
+        assert c1
+        let _ = sh(repo.clone(), "echo wip > wip.txt")?
+        let (c2, d2) = main_tree_clean(repo.clone())
+        assert !c2 && std.text.contains(d2, "wip.txt")
+    }
+}
+
+test "r5 paths: canonical_path resolves relative paths, dot segments, trailing slashes and symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-r5-paths")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        r5_repo(repo.clone())?
+        let abs = canonical_path(repo.clone())
+        assert std.text.starts_with(abs, "/")
+        assert same_repo_path("${repo}/", repo.clone())
+        assert same_repo_path("${repo}/../repo", repo.clone())
+        let _ = sh(tmp.path(), "ln -s repo link")?
+        assert same_repo_path(tmp.join("link")?, repo.clone())
+        let other = tmp.join("other")?
+        r5_repo(other.clone())?
+        assert !same_repo_path(other, repo.clone())
+        // non-existent db path still becomes absolute
+        let dbc = canonical_path("${repo}/new-dir/../ledger.db")
+        assert dbc == "${abs}/ledger.db"
+    }
+}
+
+priv fn r5_standin_cfg(coder: str) -> FactoryConfig {
+    let c = default_factory_config()
+    FactoryConfig {
+        coder: RoleConfig { cli: "sh", args: ["-c", coder.clone()], timeout_sec: 30 },
+        reviewer: RoleConfig { cli: "sh", args: ["-c", "echo '{\"verdict\":\"approve\",\"summary\":\"stand-in\"}'"], timeout_sec: 30 },
+        ..c
+    }
+}
+
+priv fn seed_story_stage(id: str, repo: str, test_cmd: str, stage: Stage, plan_approved: bool) needs { sql.Db } fails { sql.Error } {
+    let s0 = StoryState.initial(.Auto, 3, 3)
+    let s = StoryState {
+        stage: stage.clone(),
+        g0_passed: true,
+        g1_passed: true,
+        g2_passed: true,
+        plan_approved,
+        approved_by_agent: true,
+        resume_stage: .Build,
+        ..s0
+    }
+    ledger_put_story(id.clone(), "r5", "resume test story", "default-sdlc", s, 1)?
+    ledger_put_story_meta(id.clone(), repo, test_cmd, "factory/${id}")?
+}
+
+test "r5 resume: refuses wrong stage, repo switch, missing pinned repo; resumes Build story to Done" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-r5-resume")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        r5_repo(repo.clone())?
+        let other = tmp.join("other")?
+        r5_repo(other.clone())?
+        provide { sql.sqlite.Memory } {
+            ledger_init()?
+            let fcfg = r5_standin_cfg("echo feature >> base.txt")
+            let missing = resume_story_build("G-NOPE", repo.clone(), "", fcfg.clone())?
+            assert missing.refused && std.text.contains(missing.reason, "not found")
+
+            seed_story_stage("G-PG", repo.clone(), "true", .PlanGate, false)?
+            let pg = resume_story_build("G-PG", repo.clone(), "", fcfg.clone())?
+            assert pg.refused && std.text.contains(pg.reason, "stage PlanGate")
+
+            seed_story_stage("G-BLOCKED", repo.clone(), "true", .Blocked, true)?
+            let bl = resume_story_build("G-BLOCKED", repo.clone(), "", fcfg.clone())?
+            assert bl.refused && std.text.contains(bl.next_allowed, "unblock")
+
+            seed_build_story("G-RES", repo.clone(), "grep -q feature base.txt")?
+            let sw = resume_story_build("G-RES", other.clone(), "", fcfg.clone())?
+            assert sw.refused && std.text.contains(sw.reason, "repo_path mismatch")
+            assert sh_out(other.clone(), "git log --oneline | wc -l")? == "1"
+
+            // relative/trailing-slash spelling of the pinned repo is the same repo
+            let dirty = sh(repo.clone(), "echo wip > wip.txt")?
+            assert dirty == 0
+            let d = resume_story_build("G-RES", "${repo}/", "", fcfg.clone())?
+            assert !d.refused && !d.build.merged && d.build.final_stage == "Build"
+            assert std.text.contains(d.build.summary, "refused build")
+            assert sh_out(repo.clone(), "cat wip.txt")? == "wip"
+            let _ = sh(repo.clone(), "rm wip.txt")?
+
+            // untracked __pycache__ left by a previous test run does not block the resumed build
+            let _ = sh(repo.clone(), "mkdir -p __pycache__ && echo x > __pycache__/a.pyc")?
+            let ok = resume_story_build("G-RES", repo.clone(), "", fcfg.clone())?
+            assert !ok.refused && ok.build.ok && ok.build.merged && ok.build.final_stage == "Done"
+            assert sh_out(repo.clone(), "grep -c feature base.txt")? == "1"
+
+            // Done story cannot be resumed again
+            let again = resume_story_build("G-RES", repo.clone(), "", fcfg)?
+            assert again.refused && std.text.contains(again.reason, "stage Done")
+        }
+    }
+}
+
+test "r5 resume: story without pinned repo is refused; empty test command override falls back, never empty gate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-r5-resume2")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let bare = tmp.join("bare")?
+        r5_repo(bare.clone())?
+        provide { sql.sqlite.Memory } {
+            ledger_init()?
+            seed_build_story("G-NOPIN", "", "")?
+            let np = resume_story_build("G-NOPIN", bare.clone(), "", default_factory_config())?
+            assert np.refused && std.text.contains(np.reason, "no repo_path pinned")
+
+            seed_build_story("G-BARE", bare.clone(), "")?
+            let b = resume_story_build("G-BARE", bare.clone(), "   ", r5_standin_cfg("echo change >> base.txt"))?
+            assert !b.refused && !b.build.ok && !b.build.merged && b.build.final_stage != "Done"
+            let assert .Some(m) = ledger_get_story_meta("G-BARE")?
+            assert std.text.contains(m.test_cmd, "no test command detected")
+        }
+    }
+}
+
+test "r5 db error: a ledger error while recording the merged gate rolls main back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-r5-dberr")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        r5_repo(repo.clone())?
+        let dbdir = tmp.join("dbdir")?
+        std.sys.Fs.make_dir_all(dbdir.clone())?
+        let before = sh_out(repo.clone(), "git rev-parse HEAD")?
+        let failed = false
+        provide { sql.sqlite.Open("${dbdir}/ledger.db", .{}) } {
+            ledger_init()?
+            seed_build_story("G-DBERR", repo.clone(), "true")?
+            std.sys.Fs.write("${dbdir}/drop_outputs.py", std.bytes.of_str("import sqlite3\nc = sqlite3.connect('${dbdir}/ledger.db')\nc.execute('DROP TABLE outputs')\nc.commit()\n"))?
+            // On merged main only: make the ledger directory unwritable and pass the gate.
+            let tc = "if git log -1 --pretty=%s | grep -q '^Merge '; then python3 '${dbdir}/drop_outputs.py'; fi; grep -q feature base.txt"
+            let r = try {
+                let _ = run_story_build_loop("G-DBERR", repo.clone(), tc, default_factory_config(), "echo feature >> base.txt", "true")?
+                false
+            } catch {
+                FactoryError { .. } => true,
+                sql.Error.Internal => true,
+                sql.Error.Busy => true,
+                sql.Error.Connection => true,
+                sql.Error.Constraint => true,
+                sql.Error.Decode => true,
+                sql.Error.ForeignKeyViolation => true,
+                sql.Error.MigrationMismatch { .. } => true,
+                sql.Error.NotFound => true,
+                sql.Error.Syntax { .. } => true,
+                sql.Error.Timeout => true,
+                sql.Error.Transaction => true,
+                sql.Error.UniqueViolation => true,
+                sql.Error.Usage => true,
+                std.sys.IoError { .. } => false,
+            }
+            failed = r
+        }
+        let _ = sh(dbdir.clone(), "chmod -R u+w .")?
+        assert failed
+        assert sh_out(repo.clone(), "git rev-parse HEAD")? == before
+    }
+}
+
+test "r5b committed ledger: a modified committed ledger (and its wal) does not make main dirty, and is not staged for deletion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-r5b-committed")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        r5_repo(repo.clone())?
+        let db = "${repo}/.blood-factory.db"
+        provide { sql.sqlite.Open(db.clone(), .{}) } {
+            ledger_init()?
+            seed_build_story("G-COMMITTED", repo.clone(), "grep -q feature base.txt")?
+            let _ = sh(repo.clone(), "git add -f .blood-factory.db .blood-factory.db-wal .blood-factory.db-shm && git commit -qm ledger")?
+            seed_build_story("G-COMMITTED-B", repo.clone(), "true")?
+            let status = sh_out(repo.clone(), "git status --porcelain")?
+            assert std.text.contains(status, " M .blood-factory.db")
+            let (clean, detail) = main_tree_clean(repo.clone())
+            assert clean
+            unstage_ledger_files(repo.clone())
+            assert !std.text.contains(sh_out(repo.clone(), "git diff --cached --name-status")?, "D")
+            let out = run_story_build_loop("G-COMMITTED", repo.clone(), "grep -q feature base.txt", r5_standin_cfg("echo feature >> base.txt"), "", "")?
+            assert out.merged
+            assert out.final_stage == "Done"
+            assert sh(repo.clone(), "git cat-file -e HEAD:.blood-factory.db")? == 0
+            let assert .Some(row) = ledger_get_story("G-COMMITTED")?
+            assert row.stage == "Done"
+        }
+    }
+}
+
+test "r5b untracked output: an untracked file created by the merged gate does not stop the rollback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-r5b-untracked")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        r5_repo(repo.clone())?
+        let before = sh_out(repo.clone(), "git rev-parse HEAD")?
+        provide { sql.sqlite.Memory } {
+            ledger_init()?
+            seed_build_story("G-UNTRACKED", repo.clone(), "true")?
+            let tc = "if git log -1 --pretty=%s | grep -q '^Merge '; then echo cov > .coverage; exit 1; fi; grep -q feature base.txt"
+            let out = run_story_build_loop("G-UNTRACKED", repo.clone(), tc, default_factory_config(), "echo feature >> base.txt", "true")?
+            assert !out.merged
+            assert !std.text.contains(out.summary, "rollback NOT performed")
+            assert sh_out(repo.clone(), "git rev-parse HEAD")? == before
+        }
+    }
+}
+
+test "r5b stale pass: a Done write that fails after the merged gate rolls back and invalidates the passing MERGED_TEST_GATE" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("blood-factory-r5b-stale")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        r5_repo(repo.clone())?
+        let before = sh_out(repo.clone(), "git rev-parse HEAD")?
+        provide { sql.sqlite.Memory } {
+            ledger_init()?
+            seed_build_story("G-STALE", repo.clone(), "grep -q feature base.txt")?
+            let _ = sql"CREATE TRIGGER r5b_fail_done BEFORE UPDATE ON stories WHEN NEW.stage = 'Done' BEGIN SELECT RAISE(ABORT, 'simulated Done failure'); END".exec()?
+            let failed = try {
+                let _ = run_story_build_loop("G-STALE", repo.clone(), "grep -q feature base.txt", r5_standin_cfg("echo feature >> base.txt"), "", "")?
+                false
+            } catch {
+                FactoryError { .. } => true,
+                sql.Error.Internal => true,
+                sql.Error.Busy => true,
+                sql.Error.Connection => true,
+                sql.Error.Constraint => true,
+                sql.Error.Decode => true,
+                sql.Error.ForeignKeyViolation => true,
+                sql.Error.MigrationMismatch { .. } => true,
+                sql.Error.NotFound => true,
+                sql.Error.Syntax { .. } => true,
+                sql.Error.Timeout => true,
+                sql.Error.Transaction => true,
+                sql.Error.UniqueViolation => true,
+                sql.Error.Usage => true,
+                std.sys.IoError { .. } => false,
+            }
+            assert failed
+            assert sh_out(repo.clone(), "git rev-parse HEAD")? == before
+            let assert .Some(row) = ledger_get_story("G-STALE")?
+            assert row.stage == "Build"
+            assert !ledger_has_computed_merged_pass("G-STALE")?
+            let _ = sql"DROP TRIGGER r5b_fail_done".exec()?
+            // A later successful build records a new passing row, which counts again.
+            ledger_record_gate("G-STALE", "MERGED_TEST_GATE", true, .Computed, "later pass", 99)?
+            assert ledger_has_computed_merged_pass("G-STALE")?
+        }
+    }
+}

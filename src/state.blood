@@ -1,0 +1,288 @@
+/// Factory task lifecycle: the real transition engine plus its declarative `verify` model.
+///
+///   Queued -> Worktree -> Coding -> GateCheck -> Review -> Done
+///                              ^        |          |
+///                              +-- retry (gate fail / review reject, retries < max_retries)
+///                                       |          |
+///                                       +--> Failed (retry budget exhausted)
+namespace blood_factory
+
+@derive(Eq, Ord, Hash, Copy, Show)
+pub enum Phase {
+    Queued,
+    Worktree,
+    Coding,
+    GateCheck,
+    Review,
+    Done,
+    Failed,
+}
+
+/// External events delivered to the engine (scheduler decisions and worker/gate/review outcomes).
+@derive(Eq, Ord, Hash, Copy, Show)
+pub enum Event {
+    Start,
+    WorktreeReady,
+    Coded,
+    GateOk,
+    GateFail,
+    ReviewOk,
+    ReviewReject,
+}
+
+pub fn Phase.name(p: Phase) -> str {
+    match p {
+        .Queued => "Queued",
+        .Worktree => "Worktree",
+        .Coding => "Coding",
+        .GateCheck => "GateCheck",
+        .Review => "Review",
+        .Done => "Done",
+        .Failed => "Failed",
+    }
+}
+
+pub fn Event.name(e: Event) -> str {
+    match e {
+        .Start => "Start",
+        .WorktreeReady => "WorktreeReady",
+        .Coded => "Coded",
+        .GateOk => "GateOk",
+        .GateFail => "GateFail",
+        .ReviewOk => "ReviewOk",
+        .ReviewReject => "ReviewReject",
+    }
+}
+
+pub fn Phase.is_terminal(p: Phase) -> bool {
+    p is .Done || p is .Failed
+}
+
+/// One factory task as the engine sees it.
+@derive(Eq, Ord, Hash, Copy, Show)
+pub struct TaskState {
+    pub phase: Phase,
+    pub retries: u64,
+    pub max_retries: u64,
+    pub gate_passed: bool,
+    pub review_approved: bool,
+    pub worktree_locked: bool,
+}
+
+pub fn TaskState.initial(max_retries: u64) -> TaskState {
+    TaskState {
+        phase: .Queued,
+        retries: 0,
+        max_retries,
+        gate_passed: false,
+        review_approved: false,
+        worktree_locked: false,
+    }
+}
+
+/// The real transition engine used by the runner. `.None` means the event is illegal in this state.
+/// Written as an explicit phase x event table, independent of the declarative spec below.
+pub fn engine_step(s: TaskState, e: Event) -> Option<TaskState> {
+    let n = s
+    match s.phase {
+        .Queued => {
+            if !(e is .Start) { return .None }
+            n.phase = .Worktree
+            n.worktree_locked = true
+        },
+        .Worktree => {
+            if !(e is .WorktreeReady) { return .None }
+            n.phase = .Coding
+        },
+        .Coding => {
+            if !(e is .Coded) { return .None }
+            n.phase = .GateCheck
+            n.gate_passed = false
+        },
+        .GateCheck => {
+            if e is .GateOk {
+                n.phase = .Review
+                n.gate_passed = true
+            } else if e is .GateFail {
+                n.gate_passed = false
+                if s.retries < s.max_retries {
+                    n.retries = s.retries + 1
+                    n.phase = .Coding
+                } else {
+                    n.phase = .Failed
+                    n.worktree_locked = false
+                }
+            } else {
+                return .None
+            }
+        },
+        .Review => {
+            if e is .ReviewOk {
+                // Guard: never approve work whose gate did not pass.
+                if !s.gate_passed { return .None }
+                n.phase = .Done
+                n.review_approved = true
+                n.worktree_locked = false
+            } else if e is .ReviewReject {
+                n.review_approved = false
+                n.gate_passed = false
+                if s.retries < s.max_retries {
+                    n.retries = s.retries + 1
+                    n.phase = .Coding
+                } else {
+                    n.phase = .Failed
+                    n.worktree_locked = false
+                }
+            } else {
+                return .None
+            }
+        },
+        .Done => return .None,
+        .Failed => return .None,
+    }
+    .Some(n)
+}
+
+// ---------------------------------------------------------------------------
+// Declarative specification for pkg/verify
+// ---------------------------------------------------------------------------
+
+/// Spec actions mirror engine events one-to-one so conformance can replay them.
+@derive(Eq, Ord, Hash, Copy, Show)
+pub enum Action {
+    Start,
+    WorktreeReady,
+    Coded,
+    GateOk,
+    GateFail,
+    ReviewOk,
+    ReviewReject,
+}
+
+pub fn Action.event(a: Action) -> Event {
+    match a {
+        .Start => .Start,
+        .WorktreeReady => .WorktreeReady,
+        .Coded => .Coded,
+        .GateOk => .GateOk,
+        .GateFail => .GateFail,
+        .ReviewOk => .ReviewOk,
+        .ReviewReject => .ReviewReject,
+    }
+}
+
+pub fn all_actions() -> Vec<Action> {
+    [.Start, .WorktreeReady, .Coded, .GateOk, .GateFail, .ReviewOk, .ReviewReject]
+}
+
+/// Planted bugs for the fail-first mutation gates.
+@derive(Eq, Copy)
+pub enum Bug {
+    None,
+    /// `Coded` jumps straight from `Coding` to `Review`, skipping `GateCheck`.
+    SkipGate,
+    /// A gate failure retries even when the retry budget is exhausted.
+    UnboundedRetry,
+    /// Terminal states keep (or re-take) the worktree lock and accept a stray event.
+    TerminalLeak,
+    /// Review approval is accepted without a passed gate.
+    ApproveWithoutGate,
+}
+
+@derive(Eq, Copy)
+pub struct FactoryModel {
+    pub max_retries: u64,
+    pub bug: Bug,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Pred {
+    Terminal,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Law {
+    Progress,
+}
+
+/// Declarative spec transition relation (table of guarded rules).
+pub fn spec_step(m: FactoryModel, s: TaskState, a: Action) -> Option<TaskState> {
+    let n = s
+    if s.phase.is_terminal() {
+        if m.bug is .TerminalLeak && a is .Start {
+            n.worktree_locked = true
+            return .Some(n)
+        }
+        return .None
+    }
+    match (s.phase, a) {
+        (.Queued, .Start) => {
+            n.phase = .Worktree
+            n.worktree_locked = true
+        },
+        (.Worktree, .WorktreeReady) => n.phase = .Coding,
+        (.Coding, .Coded) => {
+            if m.bug is .SkipGate {
+                n.phase = .Review
+            } else {
+                n.phase = .GateCheck
+                n.gate_passed = false
+            }
+        },
+        (.GateCheck, .GateOk) => {
+            n.phase = .Review
+            n.gate_passed = true
+        },
+        (.GateCheck, .GateFail) => {
+            if s.retries < s.max_retries || m.bug is .UnboundedRetry {
+                n.retries = s.retries + 1
+                n.phase = .Coding
+                n.gate_passed = false
+            } else {
+                n.phase = .Failed
+                n.worktree_locked = false
+            }
+        },
+        (.Review, .ReviewOk) => {
+            if s.gate_passed || m.bug is .ApproveWithoutGate || m.bug is .SkipGate {
+                n.phase = .Done
+                n.review_approved = true
+                n.worktree_locked = false
+            } else {
+                return .None
+            }
+        },
+        (.Review, .ReviewReject) => {
+            n.gate_passed = false
+            n.review_approved = false
+            if s.retries < s.max_retries || m.bug is .UnboundedRetry {
+                n.retries = s.retries + 1
+                n.phase = .Coding
+            } else {
+                n.phase = .Failed
+                n.worktree_locked = false
+            }
+        },
+        _ => return .None,
+    }
+    .Some(n)
+}
+
+/// Safety invariants checked in every reachable state.
+pub fn invariants(s: TaskState, mut broken: Vec<str>) {
+    if s.phase is .Done && !(s.gate_passed && s.review_approved) {
+        broken.push("done_without_gate_and_review")
+    }
+    if s.review_approved && !s.gate_passed {
+        broken.push("review_approved_without_gate")
+    }
+    if s.retries > s.max_retries {
+        broken.push("retries_exceed_max")
+    }
+    if s.phase.is_terminal() && s.worktree_locked {
+        broken.push("terminal_holds_worktree_lock")
+    }
+    if !s.phase.is_terminal() && !(s.phase is .Queued) && !s.worktree_locked {
+        broken.push("active_task_without_worktree_lock")
+    }
+}

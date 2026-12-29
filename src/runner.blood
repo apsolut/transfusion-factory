@@ -1,0 +1,272 @@
+/// Native worktree & worker runner: real git worktrees, real worker/gate/review child processes,
+/// bounded parallelism via `std.tasks` scopes, and every transition persisted to the SQLite ledger.
+namespace blood_factory
+
+/// A factory job: shell scripts executed with `sh -c` inside the task's git worktree.
+/// The runner writes the 1-based attempt number to `.factory_attempt` before each worker run.
+@derive(Eq, Show)
+pub struct Job {
+    pub id: str,
+    pub worker: str,
+    pub gate: str,
+    pub review: str,
+}
+
+@derive(Show)
+pub struct TaskReport {
+    pub id: str,
+    pub state: TaskState,
+    pub attempts: u64,
+    pub worktree_path: str,
+    pub worktree_removed: bool,
+    pub started_ms: u64,
+    pub finished_ms: u64,
+    pub log: Vec<str>,
+}
+
+@derive(Show)
+pub struct FactoryError {
+    pub task_id: str,
+    pub message: str,
+}
+
+pub struct RunConfig {
+    pub root: str,
+    pub repo: str,
+    pub max_retries: u64,
+    pub timeout_ns: u64,
+}
+
+/// Result of one child process.
+@derive(Show)
+pub struct ProcResult {
+    pub exit_code: i64,
+    pub stdout: str,
+    pub stderr: str,
+    pub elapsed_ms: u64,
+}
+
+pub fn ProcResult.ok(p: ProcResult) -> bool {
+    p.exit_code == 0
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128 + number.to_i64(),
+        .Unknown => -1,
+    }
+}
+
+/// Runs a program with args, capturing stdout/stderr and the exit status (nonzero is data, not failure).
+pub fn run_argv(program: str, args: Vec<str>, cwd: str, timeout_ns: u64) -> ProcResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if cwd.len() > 0 { std.sys.in_dir(mut cmd, cwd) }
+    if timeout_ns > 0 { std.sys.timeout(mut cmd, timeout_ns) }
+    let out = std.sys.Process.run_status(cmd)?
+    ProcResult { exit_code: exit_code_of(out.status), stdout: out.stdout, stderr: out.stderr, elapsed_ms: out.elapsed_ms }
+}
+
+pub fn run_shell(script: str, cwd: str, timeout_ns: u64) -> ProcResult needs { std.sys.Process } fails { std.sys.IoError } {
+    run_argv("sh", ["-c", script.clone()], cwd, timeout_ns)?
+}
+
+pub fn git(repo: str, args: Vec<str>) -> ProcResult needs { std.sys.Process } fails { std.sys.IoError, FactoryError } {
+    let all: Vec<str> = ["-C", repo.clone()]
+    all.append_cloned(args)
+    let r = run_argv("git", all, "", 60_000_000_000)?
+    if !r.ok() {
+        fail FactoryError { task_id: "", message: "git ${args} failed (${r.exit_code}): ${r.stderr}" }
+    }
+    r
+}
+
+/// Creates a fresh demo repository with one commit at `repo`.
+pub fn init_repo(repo: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, FactoryError } {
+    std.sys.Fs.make_dir_all(repo)?
+    let _ = git(repo, ["init", "-q", "-b", "main"])?
+    std.sys.Fs.write_atomic("${repo}/README.md", "# blood-factory demo repo\n")?
+    let _ = git(repo, ["add", "README.md"])?
+    let _ = git(repo, ["-c", "user.name=blood-factory", "-c", "user.email=factory@localhost", "commit", "-q", "-m", "initial"])?
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+/// Applies one engine event, persists the transition and the new task row.
+priv fn advance(id: str, s: TaskState, e: Event, attempts: u64, wt: str, t0: u64, mut log: Vec<str>) -> TaskState needs { sql.Db, std.sys.Clock } fails { sql.Error, FactoryError } {
+    if engine_step(s, e) is .Some(next) {
+        let at = now_ms() - t0
+        ledger_transition(id, s.phase, e, next, at)?
+        ledger_put_task(id, next, attempts, wt)?
+        log.push("[+${at}ms] ${id}: ${s.phase.name()} --${e.name()}--> ${next.phase.name()} (retries ${next.retries}/${next.max_retries}, lock=${next.worktree_locked})")
+        next
+    } else {
+        fail FactoryError { task_id: id.clone(), message: "illegal event ${e.name()} in ${s.phase.name()}" }
+    }
+}
+
+priv fn record(id: str, attempt: u64, kind: str, r: ProcResult) needs { sql.Db } fails { sql.Error } {
+    ledger_output(id, attempt, kind, r.exit_code, std.text.trim_end(r.stdout), std.text.trim_end(r.stderr), r.elapsed_ms)?
+}
+
+priv fn one_line(s: str) -> str {
+    std.text.replace(std.text.trim(s), "\n", " | ")
+}
+
+/// Runs one task end to end: worktree, worker, gate, review, bounded retries, cleanup.
+pub fn run_task(job: Job, cfg: RunConfig) -> TaskReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, sql.Error, FactoryError } {
+    let t0 = now_ms()
+    let log: Vec<str> = []
+    let wt = "${cfg.root}/worktrees/${job.id}"
+    let s = TaskState.initial(cfg.max_retries)
+    let attempts: u64 = 0
+    ledger_put_task(job.id, s, attempts, "")?
+
+    s = advance(job.id, s, .Start, attempts, wt, t0, mut log)?
+    let branch = "factory/${job.id}"
+    let add = run_argv("git", ["-C", cfg.repo.clone(), "worktree", "add", "-q", "-b", branch.clone(), wt.clone(), "main"], "", cfg.timeout_ns)?
+    record(job.id, 0, "worktree_add", add)?
+    if !add.ok() {
+        fail FactoryError { task_id: job.id.clone(), message: "git worktree add failed: ${add.stderr}" }
+    }
+    log.push("[+${now_ms() - t0}ms] ${job.id}: git worktree add ${wt} (branch ${branch}) exit 0")
+    s = advance(job.id, s, .WorktreeReady, attempts, wt, t0, mut log)?
+
+    while !s.phase.is_terminal() {
+        attempts += 1
+        std.sys.Fs.write_atomic("${wt}/.factory_attempt", "${attempts}\n")?
+        let w = run_shell(job.worker, wt, cfg.timeout_ns)?
+        record(job.id, attempts, "worker", w)?
+        log.push("[+${now_ms() - t0}ms] ${job.id}: attempt ${attempts} worker exit ${w.exit_code} (${w.elapsed_ms}ms): ${one_line(w.stdout)}${one_line(w.stderr)}")
+        s = advance(job.id, s, .Coded, attempts, wt, t0, mut log)?
+
+        let g = run_shell(job.gate, wt, cfg.timeout_ns)?
+        record(job.id, attempts, "gate", g)?
+        log.push("[+${now_ms() - t0}ms] ${job.id}: attempt ${attempts} gate exit ${g.exit_code} (${g.elapsed_ms}ms): ${one_line(g.stdout)}${one_line(g.stderr)}")
+        if g.ok() {
+            s = advance(job.id, s, .GateOk, attempts, wt, t0, mut log)?
+            let rv = run_shell(job.review, wt, cfg.timeout_ns)?
+            record(job.id, attempts, "review", rv)?
+            log.push("[+${now_ms() - t0}ms] ${job.id}: attempt ${attempts} review exit ${rv.exit_code} (${rv.elapsed_ms}ms): ${one_line(rv.stdout)}${one_line(rv.stderr)}")
+            if rv.ok() {
+                s = advance(job.id, s, .ReviewOk, attempts, wt, t0, mut log)?
+            } else {
+                s = advance(job.id, s, .ReviewReject, attempts, wt, t0, mut log)?
+            }
+        } else {
+            s = advance(job.id, s, .GateFail, attempts, wt, t0, mut log)?
+        }
+    }
+
+    // Terminal: release the worktree (the lifecycle lock is already false in the engine state).
+    let rm = run_argv("git", ["-C", cfg.repo.clone(), "worktree", "remove", "--force", wt.clone()], "", cfg.timeout_ns)?
+    record(job.id, attempts, "worktree_remove", rm)?
+    let removed = rm.ok() && !std.sys.Fs.exists(wt)?
+    ledger_put_task(job.id, s, attempts, wt)?
+    let fin = now_ms()
+    log.push("[+${fin - t0}ms] ${job.id}: git worktree remove --force exit ${rm.exit_code}; ${s.phase.name()} after ${attempts} attempt(s)")
+    TaskReport {
+        id: job.id.clone(),
+        state: s,
+        attempts,
+        worktree_path: wt,
+        worktree_removed: removed,
+        started_ms: t0,
+        finished_ms: fin,
+        log,
+    }
+}
+
+/// Collapses the runner's error types into one, so a `fork` body raises a single error type.
+pub fn factory_error(task_id: str, message: str) -> FactoryError {
+    FactoryError { task_id: task_id.clone(), message: message.clone() }
+}
+
+/// Runs `jobs` in parallel using a rolling `std.sync.Channel` worker pool (concurrency = 2).
+/// Unlike paired batching, as soon as any worker finishes a job it immediately pulls the next job
+/// from `work_ch` until drained.
+pub fn run_jobs(jobs: Vec<Job>, cfg: RunConfig) -> Vec<TaskReport> needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock, sql.Db } fails { FactoryError, std.tasks.Cancelled } {
+    if jobs.len() == 0 { return [] }
+    let work_ch = std.sync.Channel.unbounded<Job>()
+    let done_ch = std.sync.Channel.unbounded<TaskReport>()
+    for job in jobs {
+        let owned = job.clone()
+        let _ = std.sync.Channel.send(work_ch, move owned)
+    }
+    std.sync.Channel.close(work_ch)
+
+    let worker_count: u64 = if jobs.len() >= 2 { 2 } else { 1 }
+    let cfg_a = cfg.clone()
+    let cfg_b = cfg.clone()
+
+    let err_msg: Option<FactoryError> = .None
+    try {
+        if worker_count == 2 {
+            scope(max_concurrency = 2) {
+                let wa = fork { run_worker_loop(work_ch, done_ch, cfg_a)? }
+                let wb = fork { run_worker_loop(work_ch, done_ch, cfg_b)? }
+                let ra = std.tasks.Task.join(move wa)
+                let rb = std.tasks.Task.join(move wb)
+                ra?
+                rb?
+            }
+        } else {
+            scope(max_concurrency = 1) {
+                let wa = fork { run_worker_loop(work_ch, done_ch, cfg_a)? }
+                std.tasks.Task.join(move wa)?
+            }
+        }
+    } catch {
+        FactoryError { task_id, message } => { err_msg = .Some(FactoryError { task_id, message }) },
+    }
+
+    std.sync.Channel.close(done_ch)
+    let reports = std.sync.Channel.into_vec(move done_ch)
+    std.sync.Channel.release(move work_ch)
+
+    if err_msg is .Some(e) { fail e }
+    reports
+}
+
+priv fn run_worker_loop(work_ch: std.sync.Channel<Job>, done_ch: std.sync.Channel<TaskReport>, cfg: RunConfig) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sql.Db } fails { FactoryError } {
+    loop {
+        let maybe_job: Option<Job> = try {
+            .Some(std.sync.Channel.recv(work_ch)?)
+        } catch {
+            std.sync.ChannelClosed => .None,
+        }
+        match maybe_job {
+            .Some(job) => {
+                let rep = run_task_collapsed(job, cfg.clone())?
+                let _ = std.sync.Channel.send(done_ch, move rep)
+            }
+            .None => break,
+        }
+    }
+}
+
+/// `run_task` with every error collapsed into `FactoryError` (a fork body raises one error type).
+pub fn run_task_collapsed(job: Job, cfg: RunConfig) -> TaskReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sql.Db } fails { FactoryError } {
+    try {
+        run_task(job, cfg)?
+    } catch {
+        std.sys.IoError { kind, path } => fail factory_error(job.id, "io ${kind} ${path}"),
+        sql.Error.Syntax { at } => fail factory_error(job.id, "sql syntax at ${at}"),
+        sql.Error.MigrationMismatch { version } => fail factory_error(job.id, "sql migration mismatch ${version}"),
+        sql.Error.Connection => fail factory_error(job.id, "sql Connection"),
+        sql.Error.Busy => fail factory_error(job.id, "sql Busy"),
+        sql.Error.Timeout => fail factory_error(job.id, "sql Timeout"),
+        sql.Error.UniqueViolation => fail factory_error(job.id, "sql UniqueViolation"),
+        sql.Error.ForeignKeyViolation => fail factory_error(job.id, "sql ForeignKeyViolation"),
+        sql.Error.Constraint => fail factory_error(job.id, "sql Constraint"),
+        sql.Error.NotFound => fail factory_error(job.id, "sql NotFound"),
+        sql.Error.Decode => fail factory_error(job.id, "sql Decode"),
+        sql.Error.Transaction => fail factory_error(job.id, "sql Transaction"),
+        sql.Error.Usage => fail factory_error(job.id, "sql Usage"),
+        sql.Error.Internal => fail factory_error(job.id, "sql Internal"),
+        FactoryError { task_id, message } => fail FactoryError { task_id, message },
+    }
+}

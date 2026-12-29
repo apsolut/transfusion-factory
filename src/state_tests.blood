@@ -1,0 +1,180 @@
+/// Model checking, liveness, conformance and mutation gates for the factory lifecycle.
+namespace blood_factory
+
+impl verify.Model<TaskState, Action> for FactoryModel {
+    fn init(m: Self, mut out: Vec<TaskState>) {
+        out.push(TaskState.initial(m.max_retries))
+    }
+
+    fn actions(_m: Self, _s: TaskState, mut out: Vec<Action>) {
+        // Offer every action everywhere, so illegal actions are probed too (and conformance
+        // checks that the engine refuses them).
+        for a in all_actions() { out.push(a) }
+    }
+
+    fn step(m: Self, s: TaskState, a: Action) -> Option<TaskState> {
+        spec_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: TaskState, mut broken: Vec<verify.FailureId>) {
+        let names: Vec<str> = []
+        invariants(s, mut names)
+        for n in names {
+            broken.push(verify.FailureId.invariant("state", verify.FailureKind.Custom(n.clone())))
+        }
+    }
+}
+
+impl verify.Named<Action> for FactoryModel {
+    fn action_name(_m: Self, a: Action) -> str {
+        Event.name(a.event())
+    }
+}
+
+impl verify.Temporal<TaskState, Action, Pred, Law> for FactoryModel {
+    fn holds(_m: Self, p: Pred, s: TaskState) -> bool {
+        match p { .Terminal => s.phase.is_terminal() }
+    }
+
+    fn law(_m: Self, _a: Action) -> Option<Law> {
+        .Some(.Progress)
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<Pred>>, mut fair: Vec<verify.Fairness<Law>>) {
+        // Every task eventually reaches Done or Failed, assuming the scheduler keeps making progress.
+        props.push(.Eventually { pred: .Terminal })
+        fair.push(.Weak { law: .Progress })
+    }
+}
+
+/// The real engine, driven as a system under test.
+priv struct EngineSut {
+    priv max_retries: u64,
+    priv state: TaskState,
+}
+
+impl verify.Sut<TaskState, Action> for EngineSut {
+    fn reset(mut sut: Self) {
+        sut.state = TaskState.initial(sut.max_retries)
+    }
+
+    fn observe(sut: Self) -> TaskState {
+        sut.state
+    }
+
+    fn apply(mut sut: Self, a: Action) fails { verify.Refused } {
+        if engine_step(sut.state, a.event()) is .Some(next) {
+            sut.state = next
+        } else {
+            fail verify.Refused {}
+        }
+    }
+}
+
+priv fn count_enabled(m: FactoryModel, s: TaskState) -> u64 {
+    let n: u64 = 0
+    for a in all_actions() {
+        if spec_step(m, s, a) is .Some(_) { n += 1 }
+    }
+    n
+}
+
+test "verify: exhaustive exploration of the factory lifecycle (safety + no non-terminal deadlock)" {
+    for mr in 0u64..4u64 {
+        let m = FactoryModel { max_retries: mr, bug: .None }
+        let sp = verify.spec<FactoryModel, TaskState, Action>(m)
+        let ex = sp.try_explore(.{ name: "factory_lifecycle", deadlock: false })
+        ex.verdict.assert_proved()
+        let states = ex.space.states_len()
+        let edges = ex.space.generated_edges()
+        assert ex.space.is_exhausted()
+        let done: u64 = 0
+        let failed: u64 = 0
+        let terminals: u64 = 0
+        for i in 0u64..states {
+            let s = ex.space.get_cloned(i) ?? TaskState.initial(mr)
+            let enabled = count_enabled(m, s)
+            if s.phase.is_terminal() {
+                terminals += 1
+                // Terminal states have no outgoing transitions...
+                assert enabled == 0
+                // ...and never hold an active worktree lock.
+                assert !s.worktree_locked
+                if s.phase is .Done {
+                    done += 1
+                    assert s.gate_passed && s.review_approved
+                } else {
+                    failed += 1
+                }
+            } else {
+                // No deadlock outside Done/Failed.
+                assert enabled > 0
+            }
+            assert s.retries <= s.max_retries
+        }
+        assert done > 0 && failed > 0
+        let _ = dbg("factory_lifecycle max_retries=${mr}: ${states} states, ${edges} edges, ${terminals} terminal (${done} Done, ${failed} Failed), verdict=Proved")
+    }
+}
+
+test "verify: liveness - every task eventually reaches Done or Failed under fair progress" {
+    for mr in 0u64..4u64 {
+        let m = FactoryModel { max_retries: mr, bug: .None }
+        let sp = verify.spec<FactoryModel, TaskState, Action>(m)
+        let ex = sp.try_explore(.{ name: "factory_liveness", deadlock: false })
+        ex.verdict.assert_proved()
+        let p = sp.try_liveness(ex.space, .{ name: "factory_liveness" })
+        p.assert_proved()
+        let _ = dbg("factory_liveness max_retries=${mr}: Eventually(Done|Failed) under weak fairness = Proved")
+    }
+}
+
+test "verify: conformance - real engine_step matches the spec on every reachable edge and illegal action" {
+    for mr in 0u64..4u64 {
+        let m = FactoryModel { max_retries: mr, bug: .None }
+        let sp = verify.spec<FactoryModel, TaskState, Action>(m)
+        let space = sp.explore(.{ name: "factory_conform", deadlock: false })
+        let sut = EngineSut { max_retries: mr, state: TaskState.initial(mr) }
+        sp.conform(space, mut sut, .{ name: "factory_engine_conform" })
+    }
+    let _ = dbg("factory_engine_conform: engine conforms to spec for max_retries 0..3")
+}
+
+test "verify: mutation gates catch planted lifecycle bugs" {
+    let skip = verify.spec<FactoryModel, TaskState, Action>(FactoryModel { max_retries: 2, bug: .SkipGate })
+        .try_explore(.{ name: "factory_mutant_skip_gate", deadlock: false }).verdict
+    let unbounded = verify.spec<FactoryModel, TaskState, Action>(FactoryModel { max_retries: 2, bug: .UnboundedRetry })
+        .try_explore(.{ name: "factory_mutant_unbounded_retry", deadlock: false }).verdict
+    let leak = verify.spec<FactoryModel, TaskState, Action>(FactoryModel { max_retries: 2, bug: .TerminalLeak })
+        .try_explore(.{ name: "factory_mutant_terminal_leak", deadlock: false }).verdict
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("skip_gate_check", skip, .{}),
+        verify.breaks("unbounded_retry", unbounded, .{}),
+        verify.breaks("terminal_lock_leak", leak, .{}),
+    ]
+    for c in checks { let _ = dbg(c.render()) }
+    verify.assert_all_break(checks)
+}
+
+test "engine: happy path, retry, and exhaustion" {
+    let s0 = TaskState.initial(1)
+    let s1 = engine_step(s0, .Start) ?? s0
+    assert s1.phase is .Worktree && s1.worktree_locked
+    let s2 = engine_step(s1, .WorktreeReady) ?? s1
+    let s3 = engine_step(s2, .Coded) ?? s2
+    assert s3.phase is .GateCheck
+    let s4 = engine_step(s3, .GateFail) ?? s3
+    assert s4.phase is .Coding && s4.retries == 1
+    let s5 = engine_step(s4, .Coded) ?? s4
+    let s6 = engine_step(s5, .GateFail) ?? s5
+    assert s6.phase is .Failed && !s6.worktree_locked && s6.retries == 1
+    assert engine_step(s6, .Start) is .None
+    let r1 = engine_step(s5, .GateOk) ?? s5
+    let r2 = engine_step(r1, .ReviewReject) ?? r1
+    assert r2.phase is .Failed
+    let d1 = engine_step(r1, .ReviewOk) ?? r1
+    assert d1.phase is .Done && d1.gate_passed && d1.review_approved && !d1.worktree_locked
+    // Illegal shortcuts are refused.
+    assert engine_step(s2, .GateOk) is .None
+    assert engine_step(s0, .ReviewOk) is .None
+}

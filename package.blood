@@ -1,0 +1,21 @@
+/// Blood software factory: verified SDLC + task lifecycle, methodology packs, and stdio MCP server.
+Package {
+    name: "blood_factory"
+    version: "0.3.1"
+    src: "src"
+    entry: "blood_factory.main"
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

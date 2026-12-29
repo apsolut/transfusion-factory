@@ -1,0 +1,52 @@
+# Default Engineering SDLC Methodology Pack
+# Original checklist definitions for blood_factory.
+
+[pack]
+id = "default-sdlc"
+version = "1.0.0"
+name = "Default Engineering SDLC Pack"
+
+[policy]
+plan_gate_mode = "human"
+max_verify_failures = 3
+max_review_rejections = 3
+
+[[gates.discovery.items]]
+id = "ac_testable"
+text = "Every acceptance criterion can be checked by an automated test or concrete observation."
+required = true
+
+[[gates.discovery.items]]
+id = "scope_boundaries"
+text = "Out-of-scope behavior and explicit non-goals are documented."
+required = true
+
+[[gates.discovery.items]]
+id = "edge_cases"
+text = "Primary failure modes and boundary inputs are identified."
+required = false
+
+[[gates.reuse_audit.items]]
+id = "repo_searched"
+text = "Existing modules, libraries, and utilities in the repository were searched before proposing new code."
+required = true
+
+[[gates.reuse_audit.items]]
+id = "verdict_backed"
+text = "The reuse, extend, or build_new verdict cites concrete file paths or explains why no existing component fits."
+required = true
+
+[[gates.architecture.items]]
+id = "alternatives_compared"
+text = "At least one alternative design was evaluated alongside the chosen approach."
+required = true
+
+[[gates.architecture.items]]
+id = "tests_named"
+text = "Concrete verification checks or test cases are named in the task plan."
+required = true
+
+[[gates.architecture.items]]
+id = "rollback_considered"
+text = "Rollback, feature-flag, or safe-disable behavior is considered for risky changes."
+required = true

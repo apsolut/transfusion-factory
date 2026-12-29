@@ -1,0 +1,795 @@
+/// Hardened stdio MCP server (`blood_factory mcp`) exposing SDLC gates, refusal rules,
+/// append-only decision log, per-story pinned methodology packs, build loop, unblock, external review, and run status.
+namespace blood_factory
+
+pub struct McpServerOptions {
+    pub allow_mcp_human: bool,
+    pub factory_cfg: FactoryConfig,
+    pub test_cmd_override: str,
+    pub worker_cmd_override: str,
+    pub review_cmd_override: str,
+}
+
+pub fn default_mcp_options() -> McpServerOptions {
+    McpServerOptions {
+        allow_mcp_human: false,
+        factory_cfg: default_factory_config(),
+        test_cmd_override: "",
+        worker_cmd_override: "",
+        review_cmd_override: "",
+    }
+}
+
+@derive(std.Json)
+pub struct StoryCreateArgs {
+    pub id: str,
+    pub title: str,
+    pub description: Option<str> = .None,
+    pub plan_mode: Option<str> = .None,
+    pub repo_path: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct DiscoverySubmitArgs {
+    pub story_id: str,
+    pub acceptance_criteria: Vec<str>,
+    pub open_blocking_questions: Option<Vec<str>> = .None,
+    pub checklist: Vec<ChecklistAnswer>,
+}
+
+@derive(std.Json)
+pub struct ReuseAuditSubmitArgs {
+    pub story_id: str,
+    pub verdict: str,
+    pub evidence_paths: Option<Vec<str>> = .None,
+    pub justification: Option<str> = .None,
+    pub checklist: Vec<ChecklistAnswer>,
+}
+
+@derive(std.Json)
+pub struct ArchitectureSubmitArgs {
+    pub story_id: str,
+    pub chosen_option: str,
+    pub alternatives: Vec<str>,
+    pub tasks: Vec<str>,
+    pub checklist: Vec<ChecklistAnswer>,
+}
+
+@derive(std.Json)
+pub struct PlanApproveArgs {
+    pub story_id: str,
+    pub actor: Option<str> = .None,
+    pub note: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct DecisionAddArgs {
+    pub title: str,
+    pub choice: str,
+    pub fallback: str,
+    pub supersedes: Option<str> = .None,
+    pub affected_story_ids: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+pub struct StoryStatusArgs {
+    pub story_id: str,
+}
+
+@derive(std.Json)
+pub struct PackGetArgs {
+    pub story_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct BuildStartArgs {
+    pub story_id: str,
+    pub repo_path: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct StoryUnblockArgs {
+    pub story_id: str,
+    pub actor: str,
+    pub note: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct ReviewSubmitArgs {
+    pub story_id: str,
+    pub verdict: str,
+    pub reviewer: Option<str> = .None,
+    pub summary: Option<str> = .None,
+    pub issues: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+pub struct RunStatusArgs {
+    pub story_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct StoryResponse {
+    pub ok: bool,
+    pub story_id: str,
+    pub stage: str,
+    pub next_allowed: str,
+    pub state: StoryState,
+}
+
+@derive(std.Json)
+pub struct RefusalResponse {
+    pub ok: bool,
+    pub refused: bool,
+    pub story_id: str,
+    pub stage: str,
+    pub reason: str,
+    pub next_allowed: str,
+}
+
+@derive(std.Json)
+pub struct DecisionResponse {
+    pub ok: bool,
+    pub decision: DecisionRow,
+    pub flagged_stories: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct StoryStatusResponse {
+    pub ok: bool,
+    pub story: StoryRow,
+    pub next_allowed: str,
+    pub meta: Option<StoryMetaRow>,
+    pub gate_results: Vec<GateResultRow>,
+    pub decisions: Vec<DecisionRow>,
+    pub refusals: Vec<RefusalRow>,
+}
+
+@derive(std.Json)
+pub struct RunStatusResponse {
+    pub ok: bool,
+    pub stories: Vec<StoryRow>,
+    pub tasks: Vec<TaskRow>,
+    pub transitions: Vec<TransitionRow>,
+    pub outputs: Vec<OutputRow>,
+}
+
+priv fn mcp_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn refusal_result(story_id: str, stage: str, action: str, r: Refusal) -> mcp.Tool.Result needs { std.sys.Clock, sql.Db } fails { sql.Error } {
+    ledger_record_refusal(story_id, action, r, mcp_now_ms())?
+    let payload = RefusalResponse {
+        ok: false,
+        refused: true,
+        story_id: story_id.clone(),
+        stage: stage.clone(),
+        reason: r.reason.clone(),
+        next_allowed: r.next_allowed.clone(),
+    }
+    mcp.Tool.Result.error(std.json.encode(payload))
+}
+
+priv fn story_ok(story_id: str, state: StoryState) -> mcp.Tool.Result {
+    let payload = StoryResponse {
+        ok: true,
+        story_id: story_id.clone(),
+        stage: state.stage.name(),
+        next_allowed: state.next_allowed_hint(),
+        state: state.clone(),
+    }
+    mcp.Tool.Result.text(std.json.encode(payload))
+}
+
+priv fn story_pack_for(story_id: str, fallback: MethodologyPack) -> MethodologyPack needs { sql.Db } fails { sql.Error } {
+    match ledger_get_pinned_pack(story_id)? {
+        .Some(p) => p,
+        .None => fallback,
+    }
+}
+
+/// Applies GateFail when an in-stage G0/G1/G2 submission is refused so 3 refusals -> Blocked (B5).
+priv fn record_gate_refusal(row: StoryRow, st: StoryState, expected_stage: Stage, action: str, r: Refusal) -> mcp.Tool.Result needs { std.sys.Clock, sql.Db } fails { sql.Error } {
+    let final_stage = st.stage.name()
+    if st.stage == expected_stage {
+        if sdlc_step(st.clone(), .GateFail) is .Accepted(ns) {
+            ledger_put_story(row.id.clone(), row.title, row.description, row.pack_id, ns.clone(), mcp_now_ms())?
+            final_stage = ns.stage.name()
+        }
+    }
+    refusal_result(row.id, final_stage, action, r)?
+}
+
+pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let s_create = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"plan_mode":{"type":"string","enum":["human","auto"]},"repo_path":{"type":"string"}},"required":["id","title"]}"#,
+    )?
+    let s_disc = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"story_id":{"type":"string"},"acceptance_criteria":{"type":"array","items":{"type":"string"}},"open_blocking_questions":{"type":"array","items":{"type":"string"}},"checklist":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"answer":{"type":"string"}},"required":["id","answer"]}}},"required":["story_id","acceptance_criteria","checklist"]}"#,
+    )?
+    let s_reuse = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"story_id":{"type":"string"},"verdict":{"type":"string","enum":["reuse","extend","build_new"]},"evidence_paths":{"type":"array","items":{"type":"string"}},"justification":{"type":"string"},"checklist":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"answer":{"type":"string"}},"required":["id","answer"]}}},"required":["story_id","verdict","checklist"]}"#,
+    )?
+    let s_arch = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"story_id":{"type":"string"},"chosen_option":{"type":"string"},"alternatives":{"type":"array","items":{"type":"string"}},"tasks":{"type":"array","items":{"type":"string"}},"checklist":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"answer":{"type":"string"}},"required":["id","answer"]}}},"required":["story_id","chosen_option","alternatives","tasks","checklist"]}"#,
+    )?
+    let s_plan = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"story_id":{"type":"string"},"actor":{"type":"string","enum":["human","agent"]},"note":{"type":"string"}},"required":["story_id"]}"#,
+    )?
+    let s_dec = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"title":{"type":"string"},"choice":{"type":"string"},"fallback":{"type":"string"},"supersedes":{"type":"string"},"affected_story_ids":{"type":"array","items":{"type":"string"}}},"required":["title","choice","fallback"]}"#,
+    )?
+    let s_status = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"story_id":{"type":"string"}},"required":["story_id"]}"#,
+    )?
+    let s_pack = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"story_id":{"type":"string"}}}"#,
+    )?
+    let s_build = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"story_id":{"type":"string"},"repo_path":{"type":"string"}},"required":["story_id"]}"#,
+    )?
+    let s_unblock = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"story_id":{"type":"string"},"actor":{"type":"string","enum":["human","agent"]},"note":{"type":"string"}},"required":["story_id","actor"]}"#,
+    )?
+    let s_review = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"story_id":{"type":"string"},"verdict":{"type":"string","enum":["approve","reject"]},"reviewer":{"type":"string"},"summary":{"type":"string"},"issues":{"type":"array","items":{"type":"string"}}},"required":["story_id","verdict"]}"#,
+    )?
+    let s_run_status = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"story_id":{"type":"string"}}}"#,
+    )?
+
+    mcp.Catalog.new(tools: [
+        mcp.Tool.new("factory_story_create", "Create a new SDLC story, pin the server methodology pack, and advance from Intake to Discovery (G0).", move s_create),
+        mcp.Tool.new("factory_discovery_submit", "Submit G0 Discovery acceptance criteria, blocking questions check, and checklist (3 refusals -> Blocked).", move s_disc),
+        mcp.Tool.new("factory_reuse_audit_submit", "Submit G1 Reuse Audit verdict (reuse|extend|build_new), evidence/justification, and checklist (3 refusals -> Blocked).", move s_reuse),
+        mcp.Tool.new("factory_architecture_submit", "Submit G2 Architecture ADR (chosen option, alternatives, tasks) and checklist (3 refusals -> Blocked).", move s_arch),
+        mcp.Tool.new("factory_plan_approve", "Approve the story at PlanGate (human mode requires operator CLI unless server started with --allow-mcp-human).", move s_plan),
+        mcp.Tool.new("factory_decision_add", "Append a D-n decision with a safe fallback; superseding a decision flags affected stories.", move s_dec),
+        mcp.Tool.new("factory_story_status", "Read a story's current SDLC state, metadata, gate results, decisions, and refusals.", move s_status),
+        mcp.Tool.new("factory_pack_get", "Return the active methodology pack (or the pack pinned to a specific story_id).", move s_pack),
+        mcp.Tool.new("factory_build_start", "Run the verified worktree build + server-computed test gate + review loop for a PlanGate-approved story.", move s_build),
+        mcp.Tool.new("factory_story_unblock", "Unblock a Blocked story back to its resume_stage (requires operator CLI unless server started with --allow-mcp-human).", move s_unblock),
+        mcp.Tool.new("factory_review_submit", "Submit an external reviewer verdict (approve|reject) for a story in Build; approve requires a passing computed MERGED_TEST_GATE.", move s_review),
+        mcp.Tool.new("factory_run_status", "Query the SQLite ledger for stories, tasks, transitions, and captured outputs (optionally filtered by story_id).", move s_run_status),
+    ])?
+}
+
+priv fn handle_tool_call(call: mcp.Tool.Call, default_server_pack: MethodologyPack, opts: McpServerOptions) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, sql.Db } fails { sql.Error } {
+    let name = call.name.clone()
+    if name == "factory_pack_get" {
+        let maybe_sid: Option<str> = match try call.decode<PackGetArgs>() {
+            .Ok(a) => a.story_id,
+            .Err(_) => .None,
+        }
+        let chosen = match maybe_sid {
+            .Some(sid) => story_pack_for(sid, default_server_pack.clone())?,
+            .None => default_server_pack.clone(),
+        }
+        return mcp.Tool.Result.text(std.json.encode(chosen))
+    }
+    if name == "factory_story_create" {
+        let args = match try call.decode<StoryCreateArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        if !is_valid_story_id(args.id.clone()) {
+            return refusal_result(args.id, "None", "factory_story_create", Refusal {
+                reason: "invalid story id: must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+                next_allowed: "Call factory_story_create with an alphanumeric/hyphen/underscore story id.",
+            })?
+        }
+        if std.text.trim(args.title).len() == 0 {
+            return refusal_result(args.id, "None", "factory_story_create", Refusal {
+                reason: "story title must be non-empty",
+                next_allowed: "Call factory_story_create with a non-empty title.",
+            })?
+        }
+        if ledger_get_story(args.id.clone())? is .Some(existing) {
+            let st = existing.to_state()
+            return refusal_result(args.id, st.stage.name(), "factory_story_create", Refusal {
+                reason: "story '${existing.id}' already exists in stage ${st.stage.name()}",
+                next_allowed: st.next_allowed_hint(),
+            })?
+        }
+        let story_pack = default_server_pack.clone()
+        // Never allow an MCP caller to weaken a Human pack to Auto (B1)
+        let mode = match args.plan_mode {
+            .Some(ms) => match PlanGateMode.from_str(ms.clone()) {
+                .Some(m) => {
+                    if story_pack.plan_gate_mode == .Human && m == .Auto {
+                        return refusal_result(args.id, "None", "factory_story_create", Refusal {
+                            reason: "cannot weaken server pack plan_gate_mode from 'human' to 'auto' via MCP",
+                            next_allowed: "Omit plan_mode or pass plan_mode='human' (server pack policy governs plan gate).",
+                        })?
+                    }
+                    m
+                }
+                .None => return refusal_result(args.id, "None", "factory_story_create", Refusal {
+                    reason: "invalid plan_mode '${ms}': expected 'human' or 'auto'",
+                    next_allowed: "Call factory_story_create with plan_mode 'human' or 'auto'.",
+                })?,
+            },
+            .None => story_pack.plan_gate_mode.clone(),
+        }
+        let s0 = StoryState.initial(mode, story_pack.max_verify_failures, story_pack.max_review_rejections)
+        let s1 = match sdlc_step(s0, .StartDiscovery) {
+            .Accepted(next) => next,
+            .Refused(r) => return refusal_result(args.id, "Intake", "factory_story_create", r)?,
+        }
+        let desc = args.description ?? ""
+        ledger_put_story(args.id.clone(), args.title, desc, story_pack.id.clone(), s1.clone(), mcp_now_ms())?
+        ledger_pin_pack(args.id.clone(), story_pack)?
+        if args.repo_path is .Some(rp) {
+            // Store the canonical absolute path so later comparisons do not depend on the caller's cwd.
+            let rp_c = if std.text.trim(rp.clone()).len() > 0 { canonical_path(rp) } else { rp }
+            ledger_put_story_meta(args.id.clone(), rp_c, "", "factory/${args.id}")?
+        }
+        return story_ok(args.id, s1)
+    }
+    if name == "factory_discovery_submit" {
+        let args = match try call.decode<DiscoverySubmitArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        let row = match ledger_get_story(args.story_id.clone())? {
+            .Some(r) => r,
+            .None => return refusal_result(args.story_id.clone(), "NotFound", "factory_discovery_submit", Refusal {
+                reason: "story '${args.story_id}' not found",
+                next_allowed: "Create the story first with factory_story_create.",
+            })?,
+        }
+        let st = row.to_state()
+        let pack = story_pack_for(row.id.clone(), default_server_pack.clone())?
+        let input = DiscoveryInput {
+            acceptance_criteria: args.acceptance_criteria,
+            open_blocking_questions: args.open_blocking_questions ?? [],
+            checklist: args.checklist,
+            evidence: .SelfReported,
+        }
+        match apply_discovery(st.clone(), input.clone(), pack) {
+            .Refused(r) => return record_gate_refusal(row, st, .Discovery, "factory_discovery_submit", r)?,
+            .Accepted(next) => {
+                let ts = mcp_now_ms()
+                ledger_put_story(row.id.clone(), row.title, row.description, row.pack_id, next.clone(), ts)?
+                ledger_record_gate(row.id.clone(), "G0_Discovery", true, .SelfReported, std.json.encode(input), ts)?
+                return story_ok(row.id, next)
+            }
+        }
+    }
+    if name == "factory_reuse_audit_submit" {
+        let args = match try call.decode<ReuseAuditSubmitArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        let row = match ledger_get_story(args.story_id.clone())? {
+            .Some(r) => r,
+            .None => return refusal_result(args.story_id.clone(), "NotFound", "factory_reuse_audit_submit", Refusal {
+                reason: "story '${args.story_id}' not found",
+                next_allowed: "Create the story first with factory_story_create.",
+            })?,
+        }
+        let st = row.to_state()
+        let pack = story_pack_for(row.id.clone(), default_server_pack.clone())?
+        let verdict = match ReuseVerdict.from_str(args.verdict.clone()) {
+            .Some(v) => v,
+            .None => return record_gate_refusal(row, st.clone(), .ReuseAudit, "factory_reuse_audit_submit", Refusal {
+                reason: "invalid verdict '${args.verdict}': expected 'reuse', 'extend', or 'build_new'",
+                next_allowed: st.next_allowed_hint(),
+            })?,
+        }
+        let paths = args.evidence_paths ?? []
+        // Verify cited evidence_paths exist on disk when repo_path is known
+        if st.stage == .ReuseAudit && paths.len() > 0 {
+            if ledger_get_story_meta(row.id.clone())? is .Some(meta) {
+                if std.text.trim(meta.repo_path.clone()).len() > 0 {
+                    let missing: Vec<str> = []
+                    for p in paths {
+                        let clean = std.text.trim(p)
+                        if clean.len() == 0 { continue }
+                        if std.text.starts_with(clean, "/") || std.text.contains(clean, "..") {
+                            missing.push(clean)
+                            continue
+                        }
+                        let exists = try { std.sys.Fs.exists("${meta.repo_path}/${clean}")? } catch { std.sys.IoError { .. } => false }
+                        if !exists { missing.push(clean) }
+                    }
+                    if missing.len() > 0 {
+                        let joined = ""
+                        let first = true
+                        for m in missing { if !first { joined.push(", ") }; joined.push(m); first = false }
+                        return record_gate_refusal(row, st, .ReuseAudit, "factory_reuse_audit_submit", Refusal {
+                            reason: "G1 reuse audit refused: evidence_paths not found on disk: ${joined}",
+                            next_allowed: "Cite only existing repository file paths in evidence_paths and resubmit.",
+                        })?
+                    }
+                }
+            }
+        }
+        let input = ReuseAuditInput {
+            verdict,
+            evidence_paths: paths,
+            justification: args.justification ?? "",
+            checklist: args.checklist,
+            evidence: .SelfReported,
+        }
+        match apply_reuse_audit(st.clone(), input.clone(), pack) {
+            .Refused(r) => return record_gate_refusal(row, st, .ReuseAudit, "factory_reuse_audit_submit", r)?,
+            .Accepted(next) => {
+                let ts = mcp_now_ms()
+                ledger_put_story(row.id.clone(), row.title, row.description, row.pack_id, next.clone(), ts)?
+                ledger_record_gate(row.id.clone(), "G1_ReuseAudit", true, .SelfReported, std.json.encode(input), ts)?
+                return story_ok(row.id, next)
+            }
+        }
+    }
+    if name == "factory_architecture_submit" {
+        let args = match try call.decode<ArchitectureSubmitArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        let row = match ledger_get_story(args.story_id.clone())? {
+            .Some(r) => r,
+            .None => return refusal_result(args.story_id.clone(), "NotFound", "factory_architecture_submit", Refusal {
+                reason: "story '${args.story_id}' not found",
+                next_allowed: "Create the story first with factory_story_create.",
+            })?,
+        }
+        let st = row.to_state()
+        let pack = story_pack_for(row.id.clone(), default_server_pack.clone())?
+        let input = ArchitectureInput {
+            chosen_option: args.chosen_option,
+            alternatives: args.alternatives,
+            tasks: args.tasks,
+            checklist: args.checklist,
+            evidence: .SelfReported,
+        }
+        match apply_architecture(st.clone(), input.clone(), pack) {
+            .Refused(r) => return record_gate_refusal(row, st, .Architecture, "factory_architecture_submit", r)?,
+            .Accepted(next) => {
+                let ts = mcp_now_ms()
+                ledger_put_story(row.id.clone(), row.title, row.description, row.pack_id, next.clone(), ts)?
+                ledger_record_gate(row.id.clone(), "G2_Architecture", true, .SelfReported, std.json.encode(input), ts)?
+                return story_ok(row.id, next)
+            }
+        }
+    }
+    if name == "factory_plan_approve" {
+        let args = match try call.decode<PlanApproveArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        let row = match ledger_get_story(args.story_id.clone())? {
+            .Some(r) => r,
+            .None => return refusal_result(args.story_id.clone(), "NotFound", "factory_plan_approve", Refusal {
+                reason: "story '${args.story_id}' not found",
+                next_allowed: "Create the story first with factory_story_create.",
+            })?,
+        }
+        let st = row.to_state()
+        // R2-2: the repository must be pinned before PlanGate so approval binds to one repo.
+        let pinned_repo = match ledger_get_story_meta(row.id.clone())? {
+            .Some(m) => std.text.trim(m.repo_path),
+            .None => "",
+        }
+        if st.stage == .PlanGate && pinned_repo.len() == 0 {
+            return refusal_result(row.id, st.stage.name(), "factory_plan_approve", Refusal {
+                reason: "repo_path must be pinned before PlanGate approval",
+                next_allowed: "Create the story with repo_path (factory_story_create) before approving the plan.",
+            })?
+        }
+        let actor_str = args.actor ?? "agent"
+        let actor = match Actor.from_str(actor_str.clone()) {
+            .Some(a) => a,
+            .None => return refusal_result(row.id, st.stage.name(), "factory_plan_approve", Refusal {
+                reason: "invalid actor '${actor_str}': expected 'human' or 'agent'",
+                next_allowed: st.next_allowed_hint(),
+            })?,
+        }
+        // B1: refuse self-attested actor='human' over MCP unless operator started server with --allow-mcp-human
+        if actor == .Human && !opts.allow_mcp_human {
+            return refusal_result(row.id, st.stage.name(), "factory_plan_approve", Refusal {
+                reason: "human actor is disabled over MCP by default to prevent agent self-approval",
+                next_allowed: "Operator must run: blood_factory approve --db <DB> --story-id ${row.id} --actor human (or start MCP server with --allow-mcp-human).",
+            })?
+        }
+        match sdlc_step(st.clone(), .ApprovePlan(actor.clone())) {
+            .Refused(r) => return refusal_result(row.id, st.stage.name(), "factory_plan_approve", r)?,
+            .Accepted(next) => {
+                let ts = mcp_now_ms()
+                ledger_put_story(row.id.clone(), row.title, row.description, row.pack_id, next.clone(), ts)?
+                ledger_record_gate(row.id.clone(), "PlanGate", true, .SelfReported, std.json.encode(args), ts)?
+                return story_ok(row.id, next)
+            }
+        }
+    }
+    if name == "factory_decision_add" {
+        let args = match try call.decode<DecisionAddArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        if std.text.trim(args.title).len() == 0 || std.text.trim(args.choice).len() == 0 || std.text.trim(args.fallback).len() == 0 {
+            return refusal_result("", "Decision", "factory_decision_add", Refusal {
+                reason: "decision title, choice, and safe fallback must all be non-empty",
+                next_allowed: "Call factory_decision_add with title, choice, and fallback.",
+            })?
+        }
+        let sup = args.supersedes ?? ""
+        let aff = args.affected_story_ids ?? []
+        let (dec, flagged) = ledger_add_decision(args.title, args.choice, args.fallback, sup, aff, mcp_now_ms())?
+        let resp = DecisionResponse { ok: true, decision: dec, flagged_stories: flagged }
+        return mcp.Tool.Result.text(std.json.encode(resp))
+    }
+    if name == "factory_story_status" {
+        let args = match try call.decode<StoryStatusArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        let row = match ledger_get_story(args.story_id.clone())? {
+            .Some(r) => r,
+            .None => return refusal_result(args.story_id.clone(), "NotFound", "factory_story_status", Refusal {
+                reason: "story '${args.story_id}' not found",
+                next_allowed: "Create the story first with factory_story_create.",
+            })?,
+        }
+        let st = row.to_state()
+        let meta = ledger_get_story_meta(row.id.clone())?
+        let gates = ledger_gate_results(row.id.clone())?
+        let refs = ledger_refusals(row.id.clone())?
+        let all_decs = ledger_decisions()?
+        let matching_decs: Vec<DecisionRow> = []
+        for d in all_decs {
+            for part in std.text.split(d.affected_story_ids, ",") {
+                if std.text.trim(part) == row.id {
+                    matching_decs.push(d.clone())
+                    break
+                }
+            }
+        }
+        let resp = StoryStatusResponse {
+            ok: true,
+            story: row,
+            next_allowed: st.next_allowed_hint(),
+            meta,
+            gate_results: gates,
+            decisions: matching_decs,
+            refusals: refs,
+        }
+        return mcp.Tool.Result.text(std.json.encode(resp))
+    }
+    if name == "factory_build_start" {
+        let args = match try call.decode<BuildStartArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        let row = match ledger_get_story(args.story_id.clone())? {
+            .Some(r) => r,
+            .None => return refusal_result(args.story_id.clone(), "NotFound", "factory_build_start", Refusal {
+                reason: "story '${args.story_id}' not found",
+                next_allowed: "Create the story first with factory_story_create.",
+            })?,
+        }
+        let st = row.to_state()
+        if st.stage != .Build || !st.plan_approved {
+            return refusal_result(row.id, st.stage.name(), "factory_build_start", Refusal {
+                reason: "cannot start build: story is in stage ${st.stage.name()} (requires PlanGate-approved Build stage)",
+                next_allowed: st.next_allowed_hint(),
+            })?
+        }
+        let meta = ledger_get_story_meta(row.id.clone())?
+        let stored_repo = match meta.clone() {
+            .Some(m) => std.text.trim(m.repo_path),
+            .None => "",
+        }
+        // R2-2: the repo is fixed before PlanGate. A story approved without a pinned repo cannot
+        // pick one now, and a caller repo_path that differs from the pinned one is refused.
+        if stored_repo.len() == 0 {
+            return refusal_result(row.id, st.stage.name(), "factory_build_start", Refusal {
+                reason: "story has no repo_path pinned before PlanGate; refusing to choose a repository after approval",
+                next_allowed: "Create a new story with repo_path set at factory_story_create.",
+            })?
+        }
+        if args.repo_path is .Some(rp) {
+            let clean_rp = std.text.trim(rp)
+            if clean_rp.len() > 0 && !same_repo_path(clean_rp, stored_repo.clone()) {
+                return refusal_result(row.id, st.stage.name(), "factory_build_start", Refusal {
+                    reason: "repo_path mismatch: story is pinned to '${stored_repo}', cannot switch to '${clean_rp}'",
+                    next_allowed: "Omit repo_path or pass the pinned repo_path '${stored_repo}'.",
+                })?
+            }
+        }
+        let repo = stored_repo.clone()
+        let repo_exists = try { std.sys.Fs.exists(repo.clone())? } catch { std.sys.IoError { .. } => false }
+        if !repo_exists {
+            return refusal_result(row.id, st.stage.name(), "factory_build_start", Refusal {
+                reason: "pinned repo_path '${repo}' does not exist",
+                next_allowed: "Restore the pinned repository path.",
+            })?
+        }
+        // B2: test_cmd, worker_cmd, review_cmd, and factory_cfg come ONLY from server-side config/auto-detection, NEVER from MCP callers!
+        // Server-side --test-cmd wins; otherwise keep the test command stored for the story
+        // (e.g. `run --test-cmd X` paused at PlanGate); otherwise auto-detect. Never caller-supplied.
+        let stored_tc = match meta {
+            .Some(m) => std.text.trim(m.test_cmd),
+            .None => "",
+        }
+        let resolved_tc: str = if std.text.trim(opts.test_cmd_override.clone()).len() > 0 {
+            opts.test_cmd_override.clone()
+        } else if stored_tc.len() > 0 {
+            stored_tc
+        } else {
+            try { detect_test_cmd(repo.clone())? } catch { std.sys.IoError { .. } => "echo 'no test command' >&2; exit 1" }
+        }
+        let outcome: Result<BuildLoopOutcome, str> = try {
+            .Ok(run_story_build_loop(row.id.clone(), repo, resolved_tc, opts.factory_cfg.clone(), opts.worker_cmd_override.clone(), opts.review_cmd_override.clone())?)
+        } catch {
+            std.sys.IoError { kind, path } => .Err("io error (${kind}) at ${path}"),
+            FactoryError { message, .. } => .Err(message),
+            sql.Error.Internal => .Err("sql internal error"),
+            sql.Error.Busy => .Err("sql busy"),
+            sql.Error.Connection => .Err("sql connection error"),
+            sql.Error.Constraint => .Err("sql constraint error"),
+            sql.Error.Decode => .Err("sql decode error"),
+            sql.Error.ForeignKeyViolation => .Err("sql fk error"),
+            sql.Error.MigrationMismatch { .. } => .Err("sql migration mismatch"),
+            sql.Error.NotFound => .Err("sql not found"),
+            sql.Error.Syntax { .. } => .Err("sql syntax error"),
+            sql.Error.Timeout => .Err("sql timeout"),
+            sql.Error.Transaction => .Err("sql transaction error"),
+            sql.Error.UniqueViolation => .Err("sql unique violation"),
+            sql.Error.Usage => .Err("sql usage error"),
+        }
+        match outcome {
+            .Ok(o) => return mcp.Tool.Result.text(std.json.encode(o)),
+            .Err(msg) => return refusal_result(row.id, st.stage.name(), "factory_build_start", Refusal {
+                reason: "build loop error: ${msg}",
+                next_allowed: "Check repo_path, git state, and test suite, then retry factory_build_start.",
+            })?,
+        }
+    }
+    if name == "factory_story_unblock" {
+        let args = match try call.decode<StoryUnblockArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        let row = match ledger_get_story(args.story_id.clone())? {
+            .Some(r) => r,
+            .None => return refusal_result(args.story_id.clone(), "NotFound", "factory_story_unblock", Refusal {
+                reason: "story '${args.story_id}' not found",
+                next_allowed: "Create the story first with factory_story_create.",
+            })?,
+        }
+        let st = row.to_state()
+        let actor = match Actor.from_str(args.actor.clone()) {
+            .Some(a) => a,
+            .None => return refusal_result(row.id, st.stage.name(), "factory_story_unblock", Refusal {
+                reason: "invalid actor '${args.actor}': expected 'human' or 'agent'",
+                next_allowed: st.next_allowed_hint(),
+            })?,
+        }
+        // B1: refuse self-attested actor='human' over MCP unless operator started server with --allow-mcp-human
+        if actor == .Human && !opts.allow_mcp_human {
+            return refusal_result(row.id, st.stage.name(), "factory_story_unblock", Refusal {
+                reason: "human actor is disabled over MCP by default to prevent agent self-unblock",
+                next_allowed: "Operator must run: blood_factory unblock --db <DB> --story-id ${row.id} (or start MCP server with --allow-mcp-human).",
+            })?
+        }
+        match sdlc_step(st.clone(), .Unblock(actor)) {
+            .Refused(r) => return refusal_result(row.id, st.stage.name(), "factory_story_unblock", r)?,
+            .Accepted(next) => {
+                let ts = mcp_now_ms()
+                ledger_put_story(row.id.clone(), row.title, row.description, row.pack_id, next.clone(), ts)?
+                ledger_record_gate(row.id.clone(), "UNBLOCK", true, .SelfReported, std.json.encode(args), ts)?
+                return story_ok(row.id, next)
+            }
+        }
+    }
+    if name == "factory_review_submit" {
+        let args = match try call.decode<ReviewSubmitArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        let row = match ledger_get_story(args.story_id.clone())? {
+            .Some(r) => r,
+            .None => return refusal_result(args.story_id.clone(), "NotFound", "factory_review_submit", Refusal {
+                reason: "story '${args.story_id}' not found",
+                next_allowed: "Create the story first with factory_story_create.",
+            })?,
+        }
+        let st = row.to_state()
+        if st.stage != .Build {
+            return refusal_result(row.id, st.stage.name(), "factory_review_submit", Refusal {
+                reason: "review submission requires stage Build, currently ${st.stage.name()}",
+                next_allowed: st.next_allowed_hint(),
+            })?
+        }
+        let v = std.text.trim(args.verdict.clone()).lower()
+        let ts = mcp_now_ms()
+        if v == "reject" {
+            ledger_record_gate(row.id.clone(), "REVIEW", false, .SelfReported, std.json.encode(args), ts)?
+            match sdlc_step(st.clone(), .ReviewReject) {
+                .Refused(r) => return refusal_result(row.id, st.stage.name(), "factory_review_submit", r)?,
+                .Accepted(next) => {
+                    ledger_put_story(row.id.clone(), row.title, row.description, row.pack_id, next.clone(), ts)?
+                    return story_ok(row.id, next)
+                }
+            }
+        } else if v == "approve" {
+            // B3: Require a passing Computed MERGED_TEST_GATE (code actually merged & verified on main), never an unmerged/old TEST_GATE!
+            if !ledger_has_computed_merged_pass(row.id.clone())? {
+                return refusal_result(row.id, st.stage.name(), "factory_review_submit", Refusal {
+                    reason: "cannot approve review: no passing computed MERGED_TEST_GATE exists in the ledger for '${row.id}'",
+                    next_allowed: "Run factory_build_start so the factory builds, merges, and computes a passing MERGED_TEST_GATE on main first.",
+                })?
+            }
+            ledger_record_gate(row.id.clone(), "REVIEW", true, .SelfReported, std.json.encode(args), ts)?
+            match sdlc_step(st.clone(), .BuildComplete) {
+                .Refused(r) => return refusal_result(row.id, st.stage.name(), "factory_review_submit", r)?,
+                .Accepted(next) => {
+                    ledger_put_story(row.id.clone(), row.title, row.description, row.pack_id, next.clone(), ts)?
+                    return story_ok(row.id, next)
+                }
+            }
+        } else {
+            return refusal_result(row.id, st.stage.name(), "factory_review_submit", Refusal {
+                reason: "invalid verdict '${args.verdict}': expected 'approve' or 'reject'",
+                next_allowed: "Call factory_review_submit with verdict 'approve' or 'reject'.",
+            })?
+        }
+    }
+    if name == "factory_run_status" {
+        let maybe_sid: Option<str> = match try call.decode<RunStatusArgs>() {
+            .Ok(a) => a.story_id,
+            .Err(_) => .None,
+        }
+        let all_stories = ledger_list_stories()?
+        let all_tasks = ledger_tasks()?
+        let all_trans = ledger_transitions()?
+        let all_outs = ledger_outputs()?
+        match maybe_sid {
+            .Some(sid) => {
+                let fs: Vec<StoryRow> = []
+                for s in all_stories { if s.id == sid { fs.push(s.clone()) } }
+                let ft: Vec<TaskRow> = []
+                for t in all_tasks { if t.id == sid { ft.push(t.clone()) } }
+                let ftr: Vec<TransitionRow> = []
+                for tr in all_trans { if tr.task_id == sid { ftr.push(tr.clone()) } }
+                let fo: Vec<OutputRow> = []
+                for o in all_outs { if o.task_id == sid { fo.push(o.clone()) } }
+                return mcp.Tool.Result.text(std.json.encode(RunStatusResponse {
+                    ok: true, stories: fs, tasks: ft, transitions: ftr, outputs: fo,
+                }))
+            }
+            .None => {
+                return mcp.Tool.Result.text(std.json.encode(RunStatusResponse {
+                    ok: true, stories: all_stories, tasks: all_tasks, transitions: all_trans, outputs: all_outs,
+                }))
+            }
+        }
+    }
+    mcp.Tool.Result.error("unknown tool: ${name}")
+}
+
+/// Runs the stdio MCP server loop with explicit server-side options.
+pub fn serve_mcp_with_options(pack: MethodologyPack, opts: McpServerOptions) needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, sql.Db } fails { mcp.Error, mcp.stdio.Error, sql.Error } {
+    ledger_init()?
+    let catalog = build_mcp_catalog()?
+    let cfg = mcp.Session.Config.new("blood_factory", "0.3.1")
+    let session = mcp.Session.new(move cfg, move catalog)?
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        match move event {
+            .CallTool { call } => {
+                let id = call.id
+                let out = handle_tool_call(call, pack.clone(), opts.clone())?
+                let _ = session.reply_tool(id, move out)
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Runs the stdio MCP server loop with safe defaults (human actor disabled over MCP).
+pub fn serve_mcp(pack: MethodologyPack) needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, sql.Db } fails { mcp.Error, mcp.stdio.Error, sql.Error } {
+    serve_mcp_with_options(pack, default_mcp_options())?
+}

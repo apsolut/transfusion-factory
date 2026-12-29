@@ -1,0 +1,7 @@
+/blood_factory
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+demo-run/
+.factory-worktrees/
