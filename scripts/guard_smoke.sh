@@ -2,10 +2,9 @@
 # Round-2 guard smoke: R2-1 (approve --run-build never runs an empty test command),
 # R2-2 (repo pinned before PlanGate; no repo switch at build_start), R2-4 (dirty main refuses merge).
 set -euo pipefail
-ROOT="/workspace/blood-factory"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/blood_factory"
-T="/tmp/blood-factory-guard-smoke"
-rm -rf "$T"; mkdir -p "$T"
+T="$(mktemp -d "${TMPDIR:-/tmp}/transfusion-guard-smoke.XXXXXX")"
 DB="$T/guard.db"
 
 mkrepo() { # dir kind
@@ -97,7 +96,19 @@ grep -q "refused build: main working tree is not clean" "$T/dirty.jsonl" && echo
 [ "$(git -C "$T/dirty" rev-parse HEAD)" = "$HEAD_BEFORE" ] && [ "$(cat "$T/dirty/wip.txt")" = user-wip ] && echo "OK R2-4: main HEAD unchanged and uncommitted wip.txt preserved" || { echo "FAIL R2-4 preservation"; exit 1; }
 
 # ---- migration: old DB without max_review_rejections opens and lists stories
-cp /workspace/factory-trials/ambiguous-factory.db "$T/old.db"
+# Build an old-schema ledger (stories table without max_review_rejections) as a migration fixture.
+python3 - "$T/old.db" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("""CREATE TABLE stories (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, pack_id TEXT NOT NULL,
+    stage TEXT NOT NULL, resume_stage TEXT NOT NULL, plan_mode TEXT NOT NULL,
+    g0_passed INTEGER NOT NULL, g1_passed INTEGER NOT NULL, g2_passed INTEGER NOT NULL,
+    plan_approved INTEGER NOT NULL, approved_by_agent INTEGER NOT NULL, build_done INTEGER NOT NULL,
+    verify_failures INTEGER NOT NULL, review_rejections INTEGER NOT NULL, max_failures INTEGER NOT NULL,
+    decision_flagged INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)""")
+c.commit()
+PY
 echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"g","version":"1"}}}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"factory_run_status","arguments":{}}}' | "$BIN" mcp --db "$T/old.db" --pack "$ROOT/packs/default.toml" > "$T/old.jsonl"
 python3 -c "import sqlite3;c=sqlite3.connect('$T/old.db');cols=[r[1] for r in c.execute('pragma table_info(stories)')];assert 'max_review_rejections' in cols, cols;print('OK migration: old trial DB gained max_review_rejections')"

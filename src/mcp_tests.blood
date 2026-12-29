@@ -13,7 +13,7 @@ test "mcp: full SDLC workflow, early approval refusal, and append-only decision 
         std.sys.Stdio.Capture.feed_text("\n")
         std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"factory_pack_get","arguments":{}}}"#)
         std.sys.Stdio.Capture.feed_text("\n")
-        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"factory_story_create","arguments":{"id":"S-1","title":"Add CSV export","repo_path":"/workspace/blood-factory"}}}"#)
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"factory_story_create","arguments":{"id":"S-1","title":"Add CSV export","repo_path":"."}}}"#)
         std.sys.Stdio.Capture.feed_text("\n")
         // Early plan approval must be refused with reason + next_allowed, without mutating story
         std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"factory_plan_approve","arguments":{"story_id":"S-1","actor":"human"}}}"#)
@@ -74,7 +74,7 @@ test "mcp: review refusal without computed test pass, 3 rejections -> Blocked ->
         std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         std.sys.Stdio.Capture.feed_text("\n")
         // Create story in auto mode and advance G0 -> G1 -> G2 -> PlanGate -> Build
-        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"factory_story_create","arguments":{"id":"S-BLK","title":"Test review & unblock","plan_mode":"human","repo_path":"/workspace/blood-factory"}}}"#)
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"factory_story_create","arguments":{"id":"S-BLK","title":"Test review & unblock","plan_mode":"human","repo_path":"."}}}"#)
         std.sys.Stdio.Capture.feed_text("\n")
         // Refusal: build_start before PlanGate
         std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"factory_build_start","arguments":{"story_id":"S-BLK","repo_path":"/tmp/nope"}}}"#)

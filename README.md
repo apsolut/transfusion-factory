@@ -13,6 +13,7 @@ A gated software factory and SDLC harness written in <a href="https://blood-lang
   <img alt="MCP tools 12" src="https://img.shields.io/badge/MCP%20tools-12-1f6feb">
   <img alt="Docker ready" src="https://img.shields.io/badge/Docker-ready-2496ed?logo=docker&logoColor=white">
   <img alt="pre-alpha" src="https://img.shields.io/badge/status-pre--alpha-orange">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
 
 <p align="center">
@@ -22,7 +23,7 @@ A gated software factory and SDLC harness written in <a href="https://blood-lang
   <a href="#docker"><b>🐳 Docker</b></a>
 </p>
 
-<p align="center"><sub>The repo is private. Local copies of the guides: <a href="GETTING-STARTED.md">GETTING-STARTED.md</a> (beginner setup for Windows / Docker + Claude Code, Codex, Agy, Grok) and <a href="HOW.md">HOW.md</a> (visual guide). Ready-made client configs: <a href="examples/mcp-clients/">examples/mcp-clients/</a>.</sub></p>
+<p align="center"><sub>Source on GitHub: <a href="https://github.com/apsolut/transfusion-factory">apsolut/transfusion-factory</a> (MIT). Local copies of the guides: <a href="GETTING-STARTED.md">GETTING-STARTED.md</a> (beginner setup for Windows / Docker + Claude Code, Codex, Agy, Grok) and <a href="HOW.md">HOW.md</a> (visual guide). Ready-made client configs: <a href="examples/mcp-clients/">examples/mcp-clients/</a>.</sub></p>
 
 ---
 
@@ -126,7 +127,7 @@ Optional flags: `--db` (default `<repo>/.blood-factory.db`), `--pack` (validated
 - the test command comes from `--test-cmd`, else the command stored for the story, else repo auto-detection, and is never empty;
 - the build loop then enforces the clean-main check and the pinned reviewed tree exactly as for `factory_build_start`.
 
-Refusals are printed as `REFUSED: <reason> | next: <hint>`. Like `approve` and `unblock`, a refused `resume` exits with status 0, and refusals made before the build loop starts are not written to the ledger. `--test-cmd` is an operator override used for this build; the build loop stores the command it used for the story. Without `--pack`, the factory loads its own `packs/default.toml` (at `/workspace/blood-factory/packs/default.toml` when present) before a `packs/default.toml` in the current directory. A completed resume prints a `Blood Factory Resume Summary` JSON (`BuildLoopOutcome`).
+Refusals are printed as `REFUSED: <reason> | next: <hint>`. Like `approve` and `unblock`, a refused `resume` exits with status 0, and refusals made before the build loop starts are not written to the ledger. `--test-cmd` is an operator override used for this build; the build loop stores the command it used for the story. Without `--pack`, the factory loads its own `packs/default.toml` (the `packs/default.toml` next to the `blood_factory` executable, when present) before a `packs/default.toml` in the current directory. A completed resume prints a `Blood Factory Resume Summary` JSON (`BuildLoopOutcome`).
 
 ### 4. Stdio MCP Server (12 tools)
 
@@ -170,13 +171,13 @@ Optional operator-only flags: `--allow-mcp-human`, `--test-cmd`, `--worker-cmd`,
 {
   "mcpServers": {
     "blood_factory": {
-      "command": "/workspace/blood-factory/blood_factory",
+      "command": "/path/to/transfusion-factory/blood_factory",
       "args": [
         "mcp",
         "--db",
-        "/workspace/blood-factory/factory.db",
+        "/path/to/transfusion-factory/factory.db",
         "--pack",
-        "/workspace/blood-factory/packs/default.toml"
+        "/path/to/transfusion-factory/packs/default.toml"
       ]
     }
   }
@@ -460,7 +461,7 @@ blood build
 
 ### End-to-End Trial Results
 
-Tested against real git repositories under `/workspace/factory-trials/` with real `claude` + `agy` agents:
+Tested against real git repositories in a separate local trials folder with real `claude` + `agy` agents:
 
 | Trial | Repo / Stack | Outcome | Reuse Verdict | Attempts | Verify Fails | Review Rejects | Final Main Tests | Wall Time |
 |---|---|---|---|---|---|---|---|---|
@@ -491,6 +492,8 @@ Independent adversarial audits by the `claude` and `agy` CLIs, read-only. Report
 | 3 | FAIL, 2 blocking findings | FAIL, 2 blocking findings | clean-main check counted the factory's own `.blood-factory.db` as dirt; a story could reach Done without its reviewed code merged; both fixed (reviewed tree pinned, empty diff rejected, main must advance before Done) |
 | 4 | PASS | PASS | no blocking findings |
 | 5 | PASS | PASS | no blocking findings; claude noted non-blocking ledger edge cases, fixed afterwards with tests |
+
+The audit transcripts contain absolute paths from the original development machine; they are kept unchanged as the historical record.
 
 </details>
 
@@ -548,5 +551,6 @@ web/                   landing page + Blood WASM gate simulator (web/build.sh)
   <a href="HOW.md">HOW.md</a> ·
   <a href="GETTING-STARTED.md">GETTING-STARTED.md</a> ·
   <a href="examples/mcp-clients/">MCP client configs</a> ·
-  <a href="https://blood-lang.org/">Blood</a>
+  <a href="https://blood-lang.org/">Blood</a> ·
+  <a href="LICENSE">MIT License</a>
 </p>

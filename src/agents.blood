@@ -105,18 +105,81 @@ pub fn load_factory_config_from_str(text: str) -> FactoryConfig fails { PackErro
     }
 }
 
-pub fn resolve_factory_config(path: str) -> FactoryConfig needs { std.sys.Fs } fails { PackError, std.sys.IoError, std.Malformed } {
+priv fn fs_exists_quiet(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn dir_of(p: str) -> str {
+    try { std.path.parent_in(std.path.host_flavor(), p)? } catch { std.NotFound => "" }
+}
+
+priv fn resolved_dir_of(p: str) -> str needs { std.sys.Fs } {
+    let real = try { std.path.resolve(p)? } catch { std.sys.IoError { .. } => p.clone() }
+    dir_of(real)
+}
+
+/// Directory that holds the running `blood_factory` executable, or "" when it cannot be determined.
+/// Linux/WSL/Docker: `/proc/self/exe`. Otherwise `argv[0]`: resolved directly when it contains a
+/// path separator, looked up on `PATH` when it is a bare program name.
+pub fn factory_exe_dir() -> str needs { std.sys.Fs, std.sys.Env } {
+    if fs_exists_quiet("/proc/self/exe") {
+        let d = resolved_dir_of("/proc/self/exe")
+        if d.len() > 0 {
+            return d
+        }
+    }
+    let argv0 = match std.os.argv0_bytes() {
+        .Some(b) => try { b.to_str()? } catch { std.Malformed { .. } => "" },
+        .None => "",
+    }
+    if argv0.len() == 0 {
+        return ""
+    }
+    if std.text.contains(argv0, "/") || std.text.contains(argv0, "\\") {
+        return resolved_dir_of(argv0)
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    for dir in std.text.split(path_env, ":") {
+        let base = if dir.len() == 0 { "." } else { dir.clone() }
+        let cand = "${base}/${argv0}"
+        if fs_exists_quiet(cand) {
+            return resolved_dir_of(cand)
+        }
+        if fs_exists_quiet("${cand}.exe") {
+            return resolved_dir_of("${cand}.exe")
+        }
+    }
+    ""
+}
+
+/// Path of `rel` next to the running executable, or "" when the executable directory is unknown.
+pub fn beside_executable(rel: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let d = factory_exe_dir()
+    if d.len() == 0 { "" } else { "${d}/${rel}" }
+}
+
+/// Config lookup order: explicit `--config` path, `BLOOD_FACTORY_CONFIG`, `./factory.toml`,
+/// `factory.toml` next to the executable, built-in defaults.
+pub fn resolve_factory_config(path: str) -> FactoryConfig needs { std.sys.Fs, std.sys.Env } fails { PackError, std.sys.IoError, std.Malformed } {
     if std.text.trim(path).len() > 0 {
         if !std.sys.Fs.exists(path)? {
             fail PackError { msg: "explicit config file not found: ${path}" }
         }
         return load_factory_config_from_str(std.sys.Fs.read_text(path)?)?
     }
+    let env_cfg = std.text.trim(std.sys.Env.var("BLOOD_FACTORY_CONFIG") ?? "")
+    if env_cfg.len() > 0 {
+        if !std.sys.Fs.exists(env_cfg)? {
+            fail PackError { msg: "BLOOD_FACTORY_CONFIG file not found: ${env_cfg}" }
+        }
+        return load_factory_config_from_str(std.sys.Fs.read_text(env_cfg)?)?
+    }
     if std.sys.Fs.exists("factory.toml")? {
         return load_factory_config_from_str(std.sys.Fs.read_text("factory.toml")?)?
     }
-    if std.sys.Fs.exists("/workspace/blood-factory/factory.toml")? {
-        return load_factory_config_from_str(std.sys.Fs.read_text("/workspace/blood-factory/factory.toml")?)?
+    let exe_cfg = beside_executable("factory.toml")
+    if exe_cfg.len() > 0 && std.sys.Fs.exists(exe_cfg)? {
+        return load_factory_config_from_str(std.sys.Fs.read_text(exe_cfg)?)?
     }
     default_factory_config()
 }

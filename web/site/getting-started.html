@@ -215,11 +215,11 @@ docker run --rm hello-world</code></pre></div>
         <div class="guide-card">
           <div class="step-badge">Step 3</div>
           <h2>Get the Transfusion Factory files</h2>
-          <p><code>apsolut/transfusion-factory</code> is currently a private GitHub repo (ask Alek for an invite, or unzip a copy into <code>C:code	ransfusion-factory</code>). Once you have access:</p>
-          <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>mkdir C:code -Force
-cd C:code
+          <p><code>apsolut/transfusion-factory</code> is a public GitHub repo, so you can clone it without an invite or a GitHub account (or download the ZIP from <a href="https://github.com/apsolut/transfusion-factory" target="_blank" rel="noopener">GitHub</a> and unzip it into <code>C:\code\transfusion-factory</code>):</p>
+          <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>mkdir C:\code -Force
+cd C:\code
 git clone https://github.com/apsolut/transfusion-factory.git
-cd C:code	ransfusion-factory</code></pre></div>
+cd C:\code\transfusion-factory</code></pre></div>
           <div class="checkpoint"><strong>You should see:</strong> <code>dir docker-compose.yml</code> lists <code>docker-compose.yml</code>.</div>
         </div>
 
@@ -233,9 +233,9 @@ notepad .env</code></pre></div>
           <p>Paste your generated token into <code>.env</code> and set <code>REPOS_DIR</code>, then save (<code>Ctrl+S</code>):</p>
           <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>MCP_AUTH_TOKEN=paste_your_64_char_random_token_here
 MCP_HTTP_PORT=8765
-REPOS_DIR=C:code</code></pre></div>
+REPOS_DIR=C:\code</code></pre></div>
           <p style="font-size:0.88rem">Leave <code>ANTHROPIC_API_KEY</code> / <code>CLAUDE_CODE_OAUTH_TOKEN</code> / <code>GEMINI_API_KEY</code> blank for now unless you want the factory itself to spawn autonomous agents (Direction B).</p>
-          <div class="checkpoint"><strong>You should see:</strong> <code>Select-String -Path .env -Pattern "REPOS_DIR"</code> prints <code>REPOS_DIR=C:code</code>.</div>
+          <div class="checkpoint"><strong>You should see:</strong> <code>Select-String -Path .env -Pattern "REPOS_DIR"</code> prints <code>REPOS_DIR=C:\code</code>.</div>
         </div>
 
         <div class="guide-card">
@@ -252,13 +252,13 @@ Invoke-RestMethod http://127.0.0.1:8765/healthz</code></pre></div>
       <div class="guide-card" id="connect">
         <div class="step-badge">Step 6</div>
         <h2>Connect your AI tool</h2>
-        <p>Inside Docker, <code>C:code</code> is mounted as <code>/repos</code> — always pass <code>/repos/your-project</code> as <code>repo_path</code>. In JSON files on Windows, double every backslash: <code>C:\code</code>.</p>
+        <p>Inside Docker, <code>C:\code</code> is mounted as <code>/repos</code> — always pass <code>/repos/your-project</code> as <code>repo_path</code>. In JSON files on Windows, double every backslash: <code>C:\code</code>.</p>
 
         <h3 id="claude" style="margin-top:22px">6A. Claude Code <span class="pill-ok">Live-verified</span></h3>
         <p><strong>HTTP mode (easiest):</strong></p>
         <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>claude mcp add --transport http transfusion-factory http://127.0.0.1:8765/transfusion-factory/mcp --header "Authorization: Bearer YOUR_TOKEN"</code></pre></div>
         <p><strong>Stdio mode (auto-starts Docker):</strong></p>
-        <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>claude mcp add transfusion-factory -- docker run -i --rm -v C:code:/repos -v factory-data:/data transfusion-factory mcp --db /data/factory.db --pack /app/packs/default.toml --config /app/factory.toml</code></pre></div>
+        <div class="code-wrap"><button class="copy-btn" type="button">Copy</button><pre><code>claude mcp add transfusion-factory -- docker run -i --rm -v C:\code:/repos -v factory-data:/data transfusion-factory mcp --db /data/factory.db --pack /app/packs/default.toml --config /app/factory.toml</code></pre></div>
         <div class="checkpoint"><strong>Checkpoint:</strong> Run <code>claude mcp list</code> → you should see <code>transfusion-factory ... - ✔ Connected</code>.</div>
 
         <h3 id="codex" style="margin-top:26px">6B. OpenAI Codex CLI <span class="pill-ok">CLI &amp; config verified</span></h3>
@@ -320,7 +320,7 @@ grok mcp add --transport http transfusion-factory http://127.0.0.1:8765/transfus
           <strong>5. Git "dubious ownership"</strong> — Already fixed inside the Docker image (<code>safe.directory '*'</code>). On native/WSL, run <code>git config --global --add safe.directory '*'</code>.
         </div>
         <div class="trouble-item">
-          <strong>6. Permission denied on mounts</strong> — Keep repos in a simple folder like <code>C:code</code> (not OneDrive or <code>C:Windows</code>). On Linux, add your user to the <code>docker</code> group or use <code>sudo</code>.
+          <strong>6. Permission denied on mounts</strong> — Keep repos in a simple folder like <code>C:\code</code> (not OneDrive or <code>C:\Windows</code>). On Linux, add your user to the <code>docker</code> group or use <code>sudo</code>.
         </div>
         <div class="trouble-item">
           <strong>7. Client doesn't see the 12 tools</strong> — Restart your AI tool, approve any <code>.mcp.json</code> trust prompt, double-check <code>C:\code</code> in JSON files, and run <code>claude mcp list</code> / <code>codex mcp list</code> / <code>agy mcp list</code> / <code>grok mcp doctor</code>.

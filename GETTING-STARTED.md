@@ -107,14 +107,13 @@ mkdir C:\code -Force
 cd C:\code
 ```
 
-> **Note about repo access:** `apsolut/transfusion-factory` is currently a **private** GitHub repository.
-> - **If you have GitHub access** (or once the repo is made public), clone it with `git clone`:
+> `apsolut/transfusion-factory` is a **public** GitHub repository, so anyone can clone it without an invite or a GitHub account.
+> - Clone it with `git clone`:
 >   ```powershell
 >   git clone https://github.com/apsolut/transfusion-factory.git
 >   cd C:\code\transfusion-factory
 >   ```
->   If Git pops up a GitHub sign-in window, sign in with the account that was invited.
-> - **If you were given a ZIP file instead:** Unzip it to `C:\code\transfusion-factory` so that `docker-compose.yml` is directly inside `C:\code\transfusion-factory`, then run `cd C:\code\transfusion-factory`.
+> - **If you downloaded a ZIP file instead** (GitHub: **Code → Download ZIP**): Unzip it to `C:\code\transfusion-factory` so that `docker-compose.yml` is directly inside `C:\code\transfusion-factory`, then run `cd C:\code\transfusion-factory`.
 
 ### Checkpoint
 

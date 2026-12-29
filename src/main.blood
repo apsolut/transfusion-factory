@@ -64,7 +64,7 @@ pub fn one_line_pub(s: str) -> str {
     std.text.replace(std.text.trim(s), "\n", " | ")
 }
 
-priv fn resolve_pack(pack_path: str) -> MethodologyPack needs { std.sys.Fs } fails { PackError, std.sys.IoError, std.Malformed } {
+priv fn resolve_pack(pack_path: str) -> MethodologyPack needs { std.sys.Fs, std.sys.Env } fails { PackError, std.sys.IoError, std.Malformed } {
     if std.text.trim(pack_path).len() > 0 {
         if !std.sys.Fs.exists(pack_path)? {
             fail PackError { msg: "explicit pack file not found: ${pack_path}" }
@@ -73,8 +73,9 @@ priv fn resolve_pack(pack_path: str) -> MethodologyPack needs { std.sys.Fs } fai
     }
     // Prefer the factory's own default pack over a packs/default.toml in the current directory,
     // which may belong to the target repo and silently change the plan-gate policy.
-    if std.sys.Fs.exists("/workspace/blood-factory/packs/default.toml")? {
-        return load_pack_from_file("/workspace/blood-factory/packs/default.toml")?
+    let exe_pack = beside_executable("packs/default.toml")
+    if exe_pack.len() > 0 && std.sys.Fs.exists(exe_pack)? {
+        return load_pack_from_file(exe_pack)?
     }
     if std.sys.Fs.exists("packs/default.toml")? {
         return load_pack_from_file("packs/default.toml")?
@@ -402,7 +403,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, sql.Error, Factor
         }
 
         let offset: u64 = if args.len() > 0 && args[0] == "demo" { 1 } else { 0 }
-        let root = if args.len() > offset { args[offset].clone() } else { "/workspace/blood-factory/demo-run" }
+        let root = if args.len() > offset { args[offset].clone() } else { "./demo-run" }
         let max_retries: u64 = if args.len() > offset + 1 { (std.num.parse_u64(args[offset + 1]) ?? 2) } else { 2 }
         let db = "${root}/factory.db"
         let start = std.sys.Clock.now()

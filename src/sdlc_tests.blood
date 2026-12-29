@@ -212,7 +212,7 @@ test "sdlc verify: fail-first mutation gates catch all 4 planted bugs" {
 
 test "sdlc pack: loads packs/default.toml and enforces required checklists and gate payloads" {
     provide { std.sys.Host } {
-        let pack = load_pack_from_file("/workspace/blood-factory/packs/default.toml")?
+        let pack = load_pack_from_file("packs/default.toml")?
         assert pack.id == "default-sdlc"
         assert pack.plan_gate_mode == .Human
         assert pack.max_verify_failures == 3

@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="/workspace/blood-factory"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/blood_factory"
-TMP_DIR="/tmp/blood-factory-mcp-smoke"
-rm -rf "$TMP_DIR"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/transfusion-mcp-smoke.XXXXXX")"
 mkdir -p "$TMP_DIR/repo"
 DB="$TMP_DIR/smoke.db"
 
