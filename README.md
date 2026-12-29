@@ -1,5 +1,7 @@
 # Blood Factory (`blood_factory`)
 
+👀 **New here? Start with [HOW.md](HOW.md), a visual guide to what this is and how it works.**
+
 A formally verified software factory and SDLC harness written in **Anomaly's Blood** (`blood 0.0.26`), shipping as a single native binary with six modes:
 
 - `blood_factory run` — autonomous end-to-end SDLC pipeline using real headless AI agents (`claude` + `agy`), isolated `git worktree` execution, **Computed** test gates, adversarial cross-model review, merge that refuses a dirty `main` and rolls back on a failed merged test gate, and SQLite audit ledger.
