@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="t">Three doors into Transfusion Factory</title>
+  <desc id="d">Three entry doors lead to the same factory core. Door 1: an MCP client such as Claude Code or Cursor drives the 12 MCP tools over stdio. Door 2: the autonomous run command calls claude and agy itself. Door 3: Docker runs the same binary in a container. All three share one core of gates, build loop and SQLite ledger, and end with verified code merged into main.</desc>
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#121a2b"/>
+      <stop offset="1" stop-color="#1d1424"/>
+    </linearGradient>
+    <marker id="a2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#94a3b8"/>
+    </marker>
+    <marker id="g2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#34d399"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="1198" height="558" rx="22" fill="url(#bg2)" stroke="#334155" stroke-width="2"/>
+
+  <text x="44" y="62" font-size="32" font-weight="800" fill="#f8fafc">Three doors, one factory</text>
+  <text x="44" y="92" font-size="17" fill="#cbd5e1">However you come in, the same gates, the same build loop and the same ledger apply.</text>
+
+  <!-- Door 1 -->
+  <g transform="translate(44 124)">
+    <rect width="300" height="150" rx="14" fill="#0f2236" stroke="#38bdf8" stroke-width="2"/>
+    <circle cx="30" cy="32" r="16" fill="#38bdf8"/>
+    <text x="30" y="38" font-size="17" font-weight="800" fill="#082f49" text-anchor="middle">1</text>
+    <text x="56" y="39" font-size="19" font-weight="700" fill="#e0f2fe">MCP client</text>
+    <text x="20" y="76" font-size="14" fill="#bae6fd">Claude Code, Cursor or any</text>
+    <text x="20" y="96" font-size="14" fill="#bae6fd">MCP client drives the story</text>
+    <text x="20" y="116" font-size="14" fill="#bae6fd">step by step, tool by tool.</text>
+    <rect x="20" y="124" width="0" height="0"/>
+    <text x="20" y="138" font-size="13" font-family="'SFMono-Regular', Consolas, Menlo, monospace" fill="#7dd3fc">blood_factory mcp</text>
+  </g>
+
+  <!-- Door 2 -->
+  <g transform="translate(44 290)">
+    <rect width="300" height="150" rx="14" fill="#2a1f12" stroke="#f59e0b" stroke-width="2"/>
+    <circle cx="30" cy="32" r="16" fill="#f59e0b"/>
+    <text x="30" y="38" font-size="17" font-weight="800" fill="#451a03" text-anchor="middle">2</text>
+    <text x="56" y="39" font-size="19" font-weight="700" fill="#fef3c7">Autonomous run</text>
+    <text x="20" y="76" font-size="14" fill="#fde68a">One command. The factory calls</text>
+    <text x="20" y="96" font-size="14" fill="#fde68a">claude and agy itself and runs</text>
+    <text x="20" y="116" font-size="14" fill="#fde68a">the whole pipeline.</text>
+    <text x="20" y="138" font-size="13" font-family="'SFMono-Regular', Consolas, Menlo, monospace" fill="#fcd34d">blood_factory run …</text>
+  </g>
+
+  <!-- Door 3 -->
+  <g transform="translate(44 456)">
+    <rect width="300" height="80" rx="14" fill="#13243a" stroke="#60a5fa" stroke-width="2"/>
+    <circle cx="30" cy="30" r="16" fill="#60a5fa"/>
+    <text x="30" y="36" font-size="17" font-weight="800" fill="#0c1e3a" text-anchor="middle">3</text>
+    <text x="56" y="37" font-size="19" font-weight="700" fill="#dbeafe">Docker</text>
+    <rect x="210" y="16" width="76" height="22" rx="11" fill="#14532d"/>
+    <text x="248" y="31" font-size="11" font-weight="700" fill="#86efac" text-anchor="middle">READY</text>
+    <text x="20" y="64" font-size="14" fill="#bfdbfe">Same binary in a container, handy on Windows.</text>
+  </g>
+
+  <!-- arrows to core -->
+  <path d="M344 199 C 400 199, 400 250, 452 250" stroke="#94a3b8" stroke-width="3" fill="none" marker-end="url(#a2)"/>
+  <path d="M344 365 C 400 365, 400 320, 452 320" stroke="#94a3b8" stroke-width="3" fill="none" marker-end="url(#a2)"/>
+  <path d="M344 496 C 420 496, 400 390, 452 390" stroke="#94a3b8" stroke-width="3" fill="none" stroke-dasharray="7 5" marker-end="url(#a2)"/>
+
+  <!-- Core -->
+  <g transform="translate(460 140)">
+    <rect width="440" height="380" rx="18" fill="#1a1420" stroke="#e11d48" stroke-width="2.5"/>
+    <g transform="translate(24 22)">
+      <path d="M11 0 C11 0 0 13 0 20 a11 11 0 0 0 22 0 C22 13 11 0 11 0 z" fill="#e11d48"/>
+    </g>
+    <text x="56" y="44" font-size="22" font-weight="800" fill="#fff1f2">Transfusion Factory core</text>
+    <text x="24" y="72" font-size="14" fill="#fda4af">One Blood binary. The rules never change per door.</text>
+
+    <g font-size="14">
+      <g transform="translate(24 92)">
+        <rect width="392" height="46" rx="10" fill="#2a0f1a" stroke="#9f1239"/>
+        <text x="16" y="28" fill="#fecdd3"><tspan font-weight="700">Gates</tspan>  G0 Discovery · G1 Reuse · G2 Architecture · Plan</text>
+      </g>
+      <g transform="translate(24 148)">
+        <rect width="392" height="46" rx="10" fill="#2a0f1a" stroke="#9f1239"/>
+        <text x="16" y="28" fill="#fecdd3"><tspan font-weight="700">Build loop</tspan>  worktree · coder · real tests · review · merge</text>
+      </g>
+      <g transform="translate(24 204)">
+        <rect width="392" height="46" rx="10" fill="#2a0f1a" stroke="#9f1239"/>
+        <text x="16" y="28" fill="#fecdd3"><tspan font-weight="700">Guards</tspan>  clean main · pinned repo · pinned reviewed tree</text>
+      </g>
+      <g transform="translate(24 260)">
+        <rect width="392" height="46" rx="10" fill="#2a0f1a" stroke="#9f1239"/>
+        <text x="16" y="28" fill="#fecdd3"><tspan font-weight="700">Methodology pack</tspan>  checklists, limits, plan-gate mode</text>
+      </g>
+    </g>
+
+    <!-- ledger -->
+    <g transform="translate(24 318)">
+      <rect width="392" height="46" rx="10" fill="#0f172a" stroke="#64748b"/>
+      <ellipse cx="34" cy="23" rx="12" ry="5" fill="#334155" stroke="#94a3b8"/>
+      <path d="M22 23 v10 a12 5 0 0 0 24 0 v-10" fill="#334155" stroke="#94a3b8"/>
+      <text x="58" y="28" font-size="14" font-weight="700" fill="#e2e8f0">SQLite ledger: every gate, refusal, decision</text>
+    </g>
+  </g>
+
+  <!-- output -->
+  <line x1="900" y1="330" x2="944" y2="330" stroke="#34d399" stroke-width="3" marker-end="url(#g2)"/>
+  <g transform="translate(952 236)">
+    <rect width="204" height="190" rx="16" fill="#0f2e24" stroke="#34d399" stroke-width="2.5"/>
+    <circle cx="102" cy="52" r="26" fill="#34d399"/>
+    <path d="M89 52 l9 9 l17 -18" stroke="#052e1c" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="102" y="112" font-size="19" font-weight="800" fill="#a7f3d0" text-anchor="middle">Verified code</text>
+    <text x="102" y="138" font-size="19" font-weight="800" fill="#a7f3d0" text-anchor="middle">merged into main</text>
+    <text x="102" y="166" font-size="13" fill="#6ee7b7" text-anchor="middle">or a clear reason why not</text>
+  </g>
+</svg>

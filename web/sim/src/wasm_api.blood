@@ -1,0 +1,537 @@
+/// Thin WASM export wrapper around the real SDLC state machine (src/sdlc.blood).
+namespace blood_factory
+
+@derive(std.Json)
+pub struct LedgerEntry {
+    pub seq: u64,
+    pub event: str,
+    pub from_stage: str,
+    pub to_stage: str,
+    pub outcome: str,
+    pub actor: str,
+    pub evidence: str,
+    pub detail: str,
+}
+
+@derive(std.Json)
+pub struct SimSnapshot {
+    pub story_id: str,
+    pub request: str,
+    pub stage: str,
+    pub resume_stage: str,
+    pub plan_mode: str,
+    pub g0_passed: bool,
+    pub g1_passed: bool,
+    pub g2_passed: bool,
+    pub plan_approved: bool,
+    pub approved_by_agent: bool,
+    pub build_done: bool,
+    pub verify_failures: u64,
+    pub review_rejections: u64,
+    pub max_verify_failures: u64,
+    pub max_review_rejections: u64,
+    pub next_allowed: str,
+    pub last_ok: bool,
+    pub last_event: str,
+    pub last_reason: str,
+    pub last_next_allowed: str,
+    pub ledger: Vec<LedgerEntry>,
+}
+
+struct SimSession {
+    story_id: str,
+    request: str,
+    state: StoryState,
+    pack: MethodologyPack,
+    last_ok: bool,
+    last_event: str,
+    last_reason: str,
+    last_next_allowed: str,
+    ledger: Vec<LedgerEntry>,
+    cached_json: str,
+}
+
+priv fn bytes_to_str(data: [u8]) -> str {
+    if data.len() == 0 {
+        return ""
+    }
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < data.len() {
+        buf.push(data[i])
+        i += 1
+    }
+    match try std.text.from_utf8(buf) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn split_lines_non_empty(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.split(s, "\n") {
+        let t = std.text.trim(line)
+        if t.len() > 0 {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn mode_from_u32(v: u32) -> PlanGateMode {
+    if v == 1u32 { .Auto } else { .Human }
+}
+
+priv fn actor_from_u32(v: u32) -> Actor {
+    if v == 1u32 { .Human } else { .Agent }
+}
+
+priv fn append_ledger(
+    mut sess: SimSession,
+    event: str,
+    from_stage: str,
+    to_stage: str,
+    outcome: str,
+    actor: str,
+    evidence: str,
+    detail: str,
+) {
+    let seq = sess.ledger.len() + 1
+    sess.ledger.push(LedgerEntry {
+        seq,
+        event: event.clone(),
+        from_stage: from_stage.clone(),
+        to_stage: to_stage.clone(),
+        outcome: outcome.clone(),
+        actor: actor.clone(),
+        evidence: evidence.clone(),
+        detail: detail.clone(),
+    })
+}
+
+priv fn rebuild_json(mut sess: SimSession) {
+    let snap = SimSnapshot {
+        story_id: sess.story_id.clone(),
+        request: sess.request.clone(),
+        stage: sess.state.stage.name(),
+        resume_stage: sess.state.resume_stage.name(),
+        plan_mode: sess.state.plan_mode.name(),
+        g0_passed: sess.state.g0_passed,
+        g1_passed: sess.state.g1_passed,
+        g2_passed: sess.state.g2_passed,
+        plan_approved: sess.state.plan_approved,
+        approved_by_agent: sess.state.approved_by_agent,
+        build_done: sess.state.build_done,
+        verify_failures: sess.state.verify_failures,
+        review_rejections: sess.state.review_rejections,
+        max_verify_failures: sess.state.max_verify_failures,
+        max_review_rejections: sess.state.max_review_rejections,
+        next_allowed: sess.state.next_allowed_hint(),
+        last_ok: sess.last_ok,
+        last_event: sess.last_event.clone(),
+        last_reason: sess.last_reason.clone(),
+        last_next_allowed: sess.last_next_allowed.clone(),
+        ledger: sess.ledger.clone(),
+    }
+    sess.cached_json = std.json.encode(snap)
+}
+
+priv fn apply_gate_refusal(mut sess: SimSession, event_name: str, r: Refusal) -> u32 {
+    let from = sess.state.stage.name()
+    // Match real mcp.blood record_gate_refusal: when at G0/G1/G2, increment strike counter via GateFail.
+    let hit_blocked = false
+    if sess.state.stage == .Discovery || sess.state.stage == .ReuseAudit || sess.state.stage == .Architecture {
+        match sdlc_step(sess.state.clone(), .GateFail) {
+            .Accepted(ns) => {
+                if ns.stage == .Blocked {
+                    hit_blocked = true
+                }
+                sess.state = ns
+            }
+            .Refused(_) => {}
+        }
+    }
+    let to = sess.state.stage.name()
+    let detail = if hit_blocked {
+        "${r.reason} (3/3 strikes — story Blocked; only a human can unblock)"
+    } else {
+        r.reason.clone()
+    }
+    sess.last_ok = false
+    sess.last_event = event_name.clone()
+    sess.last_reason = detail.clone()
+    sess.last_next_allowed = if hit_blocked {
+        sess.state.next_allowed_hint()
+    } else {
+        r.next_allowed.clone()
+    }
+    append_ledger(mut sess, event_name, from, to, if hit_blocked { "blocked" } else { "refused" }, "agent", "self_reported", detail)
+    rebuild_json(mut sess)
+    0u32
+}
+
+@export("sim_create")
+pub fn sim_create(plan_mode: u32, story_id_bytes: [u8], request_bytes: [u8]) -> u64 {
+    let mode = mode_from_u32(plan_mode)
+    let pack = default_pack(mode.clone())
+    let story_id = bytes_to_str(story_id_bytes)
+    let request = bytes_to_str(request_bytes)
+    let init = StoryState.initial(mode, pack.max_verify_failures, pack.max_review_rejections)
+    let started = match sdlc_step(init.clone(), .StartDiscovery) {
+        .Accepted(ns) => ns,
+        .Refused(_) => init,
+    }
+    let sess = SimSession {
+        story_id: if story_id.len() > 0 { story_id } else { "SIM-1" },
+        request,
+        state: started,
+        pack,
+        last_ok: true,
+        last_event: "StoryCreated",
+        last_reason: "Story created in Intake and advanced to G0 Discovery.",
+        last_next_allowed: "",
+        ledger: [],
+        cached_json: "",
+    }
+    sess.last_next_allowed = sess.state.next_allowed_hint()
+    append_ledger(mut sess, "StoryCreated", "Intake", "Discovery", "accepted", "agent", "self_reported", "Pinned pack default-sdlc@1.0.0; entered G0 Discovery.")
+    rebuild_json(mut sess)
+    std.hot.box_new<SimSession>(sess)
+}
+
+@export("sim_destroy")
+pub fn sim_destroy(handle: u64) -> bool {
+    std.hot.try_box_drop<SimSession>(handle)
+}
+
+@export("sim_set_plan_mode")
+pub fn sim_set_plan_mode(handle: u64, plan_mode: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<SimSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<SimSession>(handle, move s) }
+    if s.state.plan_approved || s.state.stage.is_terminal() {
+        s.last_ok = false
+        s.last_event = "SetPlanMode"
+        s.last_reason = "Cannot change plan gate mode after plan approval or in a terminal stage."
+        s.last_next_allowed = s.state.next_allowed_hint()
+        rebuild_json(mut s)
+        return 0u32
+    }
+    let mode = mode_from_u32(plan_mode)
+    s.state = StoryState { plan_mode: mode.clone(), ..s.state.clone() }
+    s.pack = default_pack(mode.clone())
+    s.last_ok = true
+    s.last_event = "SetPlanMode"
+    s.last_reason = "Plan gate mode set to ${mode.name()}."
+    s.last_next_allowed = s.state.next_allowed_hint()
+    let st = s.state.stage.name()
+    append_ledger(mut s, "SetPlanMode", st, st, "accepted", "human", "self_reported", "PlanGate policy set to ${mode.name()}.")
+    rebuild_json(mut s)
+    1u32
+}
+
+@export("sim_submit_discovery")
+pub fn sim_submit_discovery(
+    handle: u64,
+    ac_bytes: [u8],
+    bq_bytes: [u8],
+    cl_ac_bytes: [u8],
+    cl_scope_bytes: [u8],
+    cl_edge_bytes: [u8],
+) -> u32 {
+    let .Some(s) = std.hot.try_box_take<SimSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<SimSession>(handle, move s) }
+    let input = DiscoveryInput {
+        acceptance_criteria: split_lines_non_empty(bytes_to_str(ac_bytes)),
+        open_blocking_questions: split_lines_non_empty(bytes_to_str(bq_bytes)),
+        checklist: [
+            ChecklistAnswer { id: "ac_testable", answer: bytes_to_str(cl_ac_bytes) },
+            ChecklistAnswer { id: "scope_boundaries", answer: bytes_to_str(cl_scope_bytes) },
+            ChecklistAnswer { id: "edge_cases", answer: bytes_to_str(cl_edge_bytes) },
+        ],
+        evidence: .SelfReported,
+    }
+    let from = s.state.stage.name()
+    match apply_discovery(s.state.clone(), input, s.pack.clone()) {
+        .Accepted(ns) => {
+            s.state = ns
+            s.last_ok = true
+            s.last_event = "PassDiscovery"
+            s.last_reason = "G0 Discovery passed: acceptance criteria concrete, 0 blocking questions, required checklist satisfied."
+            s.last_next_allowed = s.state.next_allowed_hint()
+            append_ledger(mut s, "PassDiscovery", from, s.state.stage.name(), "accepted", "agent", "self_reported", s.last_reason)
+            rebuild_json(mut s)
+            1u32
+        }
+        .Refused(r) => apply_gate_refusal(mut s, "G0_Discovery", r),
+    }
+}
+
+@export("sim_submit_reuse")
+pub fn sim_submit_reuse(
+    handle: u64,
+    verdict_code: u32,
+    paths_bytes: [u8],
+    just_bytes: [u8],
+    cl_searched_bytes: [u8],
+    cl_backed_bytes: [u8],
+) -> u32 {
+    let .Some(s) = std.hot.try_box_take<SimSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<SimSession>(handle, move s) }
+    let verdict = if verdict_code == 0u32 {
+        ReuseVerdict.Reuse
+    } else if verdict_code == 1u32 {
+        ReuseVerdict.Extend
+    } else {
+        ReuseVerdict.BuildNew
+    }
+    let input = ReuseAuditInput {
+        verdict: verdict.clone(),
+        evidence_paths: split_lines_non_empty(bytes_to_str(paths_bytes)),
+        justification: bytes_to_str(just_bytes),
+        checklist: [
+            ChecklistAnswer { id: "repo_searched", answer: bytes_to_str(cl_searched_bytes) },
+            ChecklistAnswer { id: "verdict_backed", answer: bytes_to_str(cl_backed_bytes) },
+        ],
+        evidence: .SelfReported,
+    }
+    let from = s.state.stage.name()
+    match apply_reuse_audit(s.state.clone(), input, s.pack.clone()) {
+        .Accepted(ns) => {
+            s.state = ns
+            s.last_ok = true
+            s.last_event = "PassReuseAudit"
+            s.last_reason = "G1 Reuse Audit passed with verdict '${verdict.name()}'."
+            s.last_next_allowed = s.state.next_allowed_hint()
+            append_ledger(mut s, "PassReuseAudit", from, s.state.stage.name(), "accepted", "agent", "self_reported", s.last_reason)
+            rebuild_json(mut s)
+            1u32
+        }
+        .Refused(r) => apply_gate_refusal(mut s, "G1_ReuseAudit", r),
+    }
+}
+
+@export("sim_submit_architecture")
+pub fn sim_submit_architecture(
+    handle: u64,
+    chosen_bytes: [u8],
+    alts_bytes: [u8],
+    tasks_bytes: [u8],
+    cl_alts_bytes: [u8],
+    cl_tests_bytes: [u8],
+    cl_rollback_bytes: [u8],
+) -> u32 {
+    let .Some(s) = std.hot.try_box_take<SimSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<SimSession>(handle, move s) }
+    let input = ArchitectureInput {
+        chosen_option: bytes_to_str(chosen_bytes),
+        alternatives: split_lines_non_empty(bytes_to_str(alts_bytes)),
+        tasks: split_lines_non_empty(bytes_to_str(tasks_bytes)),
+        checklist: [
+            ChecklistAnswer { id: "alternatives_compared", answer: bytes_to_str(cl_alts_bytes) },
+            ChecklistAnswer { id: "tests_named", answer: bytes_to_str(cl_tests_bytes) },
+            ChecklistAnswer { id: "rollback_considered", answer: bytes_to_str(cl_rollback_bytes) },
+        ],
+        evidence: .SelfReported,
+    }
+    let from = s.state.stage.name()
+    match apply_architecture(s.state.clone(), input, s.pack.clone()) {
+        .Accepted(ns) => {
+            s.state = ns
+            s.last_ok = true
+            s.last_event = "PassArchitecture"
+            s.last_reason = "G2 Architecture passed: ADR chosen option, alternatives, tasks, and checklist verified."
+            s.last_next_allowed = s.state.next_allowed_hint()
+            append_ledger(mut s, "PassArchitecture", from, s.state.stage.name(), "accepted", "agent", "self_reported", s.last_reason)
+            rebuild_json(mut s)
+            1u32
+        }
+        .Refused(r) => apply_gate_refusal(mut s, "G2_Architecture", r),
+    }
+}
+
+@export("sim_approve_plan")
+pub fn sim_approve_plan(handle: u64, actor_code: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<SimSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<SimSession>(handle, move s) }
+    let actor = actor_from_u32(actor_code)
+    let from = s.state.stage.name()
+    let ev_name = "ApprovePlan(${actor.name()})"
+    match sdlc_step(s.state.clone(), .ApprovePlan(actor.clone())) {
+        .Accepted(ns) => {
+            s.state = ns
+            s.last_ok = true
+            s.last_event = ev_name.clone()
+            s.last_reason = "Plan Gate approved by ${actor.name()}; entering isolated Build worktree."
+            s.last_next_allowed = s.state.next_allowed_hint()
+            append_ledger(mut s, ev_name, from, s.state.stage.name(), "accepted", actor.name(), "self_reported", s.last_reason)
+            rebuild_json(mut s)
+            1u32
+        }
+        .Refused(r) => {
+            s.last_ok = false
+            s.last_event = ev_name.clone()
+            s.last_reason = r.reason.clone()
+            s.last_next_allowed = r.next_allowed.clone()
+            append_ledger(mut s, ev_name, from, from, "refused", actor.name(), "self_reported", r.reason)
+            rebuild_json(mut s)
+            0u32
+        }
+    }
+}
+
+@export("sim_try_skip")
+pub fn sim_try_skip(handle: u64, target_code: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<SimSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<SimSession>(handle, move s) }
+    let ev = if target_code == 0u32 {
+        SdlcEvent.PassReuseAudit
+    } else if target_code == 1u32 {
+        SdlcEvent.PassArchitecture
+    } else if target_code == 2u32 {
+        SdlcEvent.ApprovePlan(.Agent)
+    } else {
+        SdlcEvent.BuildComplete
+    }
+    let from = s.state.stage.name()
+    let ev_name = "SkipAttempt(${ev.name()})"
+    match sdlc_step(s.state.clone(), ev) {
+        .Accepted(ns) => {
+            s.state = ns
+            s.last_ok = true
+            s.last_event = ev_name.clone()
+            s.last_reason = "Transition accepted."
+            s.last_next_allowed = s.state.next_allowed_hint()
+            append_ledger(mut s, ev_name, from, s.state.stage.name(), "accepted", "agent", "self_reported", s.last_reason)
+            rebuild_json(mut s)
+            1u32
+        }
+        .Refused(r) => {
+            s.last_ok = false
+            s.last_event = ev_name.clone()
+            s.last_reason = r.reason.clone()
+            s.last_next_allowed = r.next_allowed.clone()
+            append_ledger(mut s, ev_name, from, from, "refused", "agent", "self_reported", r.reason)
+            rebuild_json(mut s)
+            0u32
+        }
+    }
+}
+
+@export("sim_build_event")
+pub fn sim_build_event(handle: u64, kind: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<SimSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<SimSession>(handle, move s) }
+    let from = s.state.stage.name()
+    let ev = if kind == 0u32 {
+        SdlcEvent.VerifyFail
+    } else if kind == 1u32 {
+        SdlcEvent.ReviewReject
+    } else if kind == 2u32 {
+        SdlcEvent.BuildComplete
+    } else {
+        SdlcEvent.BuildFail
+    }
+    let evidence = if kind == 1u32 { "self_reported" } else { "computed" }
+    let actor = if kind == 1u32 { "agy" } else { "factory" }
+    let ev_name = ev.name()
+    match sdlc_step(s.state.clone(), ev) {
+        .Accepted(ns) => {
+            s.state = ns
+            let hit_blocked = s.state.stage == .Blocked
+            s.last_ok = kind == 2u32
+            s.last_event = ev_name.clone()
+            s.last_reason = if kind == 0u32 {
+                if hit_blocked {
+                    "[Simulated] Computed TEST_GATE failed — combined failure limit reached; story Blocked."
+                } else {
+                    "[Simulated] Computed TEST_GATE failed (exit 1); feedback returned to coder in worktree."
+                }
+            } else if kind == 1u32 {
+                if hit_blocked {
+                    "[Simulated] Adversarial reviewer (agy) rejected diff — failure limit reached; story Blocked."
+                } else {
+                    "[Simulated] Adversarial reviewer (agy) rejected diff; feedback returned to coder."
+                }
+            } else if kind == 2u32 {
+                "[Simulated] Computed TEST_GATE passed, agy approved pinned tree, merged to main, MERGED_TEST_GATE passed."
+            } else {
+                "[Simulated] MERGED_TEST_GATE failed on main — rolled back main (ledger preserved), story marked Failed."
+            }
+            s.last_next_allowed = s.state.next_allowed_hint()
+            let outcome = if kind == 2u32 {
+                "accepted"
+            } else if hit_blocked {
+                "blocked"
+            } else if kind == 3u32 {
+                "failed"
+            } else {
+                "refused"
+            }
+            append_ledger(mut s, ev_name, from, s.state.stage.name(), outcome, actor, evidence, s.last_reason)
+            rebuild_json(mut s)
+            1u32
+        }
+        .Refused(r) => {
+            s.last_ok = false
+            s.last_event = ev_name.clone()
+            s.last_reason = r.reason.clone()
+            s.last_next_allowed = r.next_allowed.clone()
+            append_ledger(mut s, ev_name, from, from, "refused", actor, evidence, r.reason)
+            rebuild_json(mut s)
+            0u32
+        }
+    }
+}
+
+@export("sim_unblock")
+pub fn sim_unblock(handle: u64, actor_code: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<SimSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<SimSession>(handle, move s) }
+    let actor = actor_from_u32(actor_code)
+    let from = s.state.stage.name()
+    let ev_name = "Unblock(${actor.name()})"
+    match sdlc_step(s.state.clone(), .Unblock(actor.clone())) {
+        .Accepted(ns) => {
+            s.state = ns
+            s.last_ok = true
+            s.last_event = ev_name.clone()
+            s.last_reason = "Human unblocked story back to ${s.state.stage.name()} with failure counters reset to 0."
+            s.last_next_allowed = s.state.next_allowed_hint()
+            append_ledger(mut s, ev_name, from, s.state.stage.name(), "accepted", "human", "self_reported", s.last_reason)
+            rebuild_json(mut s)
+            1u32
+        }
+        .Refused(r) => {
+            s.last_ok = false
+            s.last_event = ev_name.clone()
+            s.last_reason = r.reason.clone()
+            s.last_next_allowed = r.next_allowed.clone()
+            append_ledger(mut s, ev_name, from, from, "refused", actor.name(), "self_reported", r.reason)
+            rebuild_json(mut s)
+            0u32
+        }
+    }
+}
+
+@export("sim_snapshot_len")
+pub fn sim_snapshot_len(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<SimSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<SimSession>(handle, move s) }
+    s.cached_json.len().to_u32()
+}
+
+@export("sim_read_snapshot")
+pub fn sim_read_snapshot(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<SimSession>(handle) else { return 0u32 }
+    defer { std.hot.box_put<SimSession>(handle, move s) }
+    let n = s.cached_json.len()
+    if out.len() < n {
+        return 0u32
+    }
+    let i: u64 = 0
+    while i < n {
+        out[i] = s.cached_json.byte(i)
+        i += 1
+    }
+    n.to_u32()
+}

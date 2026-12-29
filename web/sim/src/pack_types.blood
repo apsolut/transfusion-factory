@@ -1,0 +1,131 @@
+/// Pure methodology pack types for the WASM simulator (matches src/pack.blood + packs/default.toml).
+namespace blood_factory
+
+@derive(std.Eq, std.Hash, std.Json)
+pub enum PlanGateMode {
+    Auto,
+    Human,
+}
+
+pub fn PlanGateMode.name(m: PlanGateMode) -> str {
+    match m {
+        .Auto => "auto",
+        .Human => "human",
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct ChecklistItem {
+    pub id: str,
+    pub text: str,
+    pub required: bool,
+}
+
+@derive(std.Eq, std.Json)
+pub struct GateSpec {
+    pub items: Vec<ChecklistItem>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct ChecklistAnswer {
+    pub id: str,
+    pub answer: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct MethodologyPack {
+    pub id: str,
+    pub version: str,
+    pub name: str,
+    pub plan_gate_mode: PlanGateMode,
+    pub max_verify_failures: u64,
+    pub max_review_rejections: u64,
+    pub discovery: GateSpec,
+    pub reuse_audit: GateSpec,
+    pub architecture: GateSpec,
+}
+
+/// Validates that every required checklist item in `spec` has a non-empty answer in `answers`.
+/// Returns `.Some(reason)` on failure, `.None` when satisfied.
+pub fn validate_checklist(spec: GateSpec, answers: Vec<ChecklistAnswer>) -> Option<str> {
+    for item in spec.items {
+        if !item.required {
+            continue
+        }
+        let found = false
+        for ans in answers {
+            if ans.id == item.id && std.text.trim(ans.answer).len() > 0 {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return .Some("missing required checklist item '${item.id}' (${item.text})")
+        }
+    }
+    .None
+}
+
+/// Exact mirror of packs/default.toml.
+pub fn default_pack(mode: PlanGateMode) -> MethodologyPack {
+    MethodologyPack {
+        id: "default-sdlc",
+        version: "1.0.0",
+        name: "Default Engineering SDLC Pack",
+        plan_gate_mode: mode.clone(),
+        max_verify_failures: 3,
+        max_review_rejections: 3,
+        discovery: GateSpec {
+            items: [
+                ChecklistItem {
+                    id: "ac_testable",
+                    text: "Every acceptance criterion can be checked by an automated test or concrete observation.",
+                    required: true,
+                },
+                ChecklistItem {
+                    id: "scope_boundaries",
+                    text: "Out-of-scope behavior and explicit non-goals are documented.",
+                    required: true,
+                },
+                ChecklistItem {
+                    id: "edge_cases",
+                    text: "Primary failure modes and boundary inputs are identified.",
+                    required: false,
+                },
+            ],
+        },
+        reuse_audit: GateSpec {
+            items: [
+                ChecklistItem {
+                    id: "repo_searched",
+                    text: "Existing modules, libraries, and utilities in the repository were searched before proposing new code.",
+                    required: true,
+                },
+                ChecklistItem {
+                    id: "verdict_backed",
+                    text: "The reuse, extend, or build_new verdict cites concrete file paths or explains why no existing component fits.",
+                    required: true,
+                },
+            ],
+        },
+        architecture: GateSpec {
+            items: [
+                ChecklistItem {
+                    id: "alternatives_compared",
+                    text: "At least one alternative design was evaluated alongside the chosen approach.",
+                    required: true,
+                },
+                ChecklistItem {
+                    id: "tests_named",
+                    text: "Concrete verification checks or test cases are named in the task plan.",
+                    required: true,
+                },
+                ChecklistItem {
+                    id: "rollback_considered",
+                    text: "Rollback, feature-flag, or safe-disable behavior is considered for risky changes.",
+                    required: true,
+                },
+            ],
+        },
+    }
+}

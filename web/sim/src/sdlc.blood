@@ -1,0 +1,702 @@
+/// Story-level SDLC state machine wrapping the build kernel.
+///
+/// Lifecycle:
+///   Intake -> Discovery (G0) -> ReuseAudit (G1) -> Architecture (G2) -> PlanGate -> Build -> Done
+///   with Blocked (after 3 verify failures or 3 review rejections; needs Human unblock), Failed, and Removed.
+///
+/// Every illegal or unmet transition returns a Refusal { reason, next_allowed } and mutates nothing.
+namespace blood_factory
+
+@derive(std.Eq, std.Hash, std.Json)
+pub enum Stage {
+    Intake,
+    Discovery,
+    ReuseAudit,
+    Architecture,
+    PlanGate,
+    Build,
+    Done,
+    Blocked,
+    Failed,
+    Removed,
+}
+
+pub fn Stage.name(st: Stage) -> str {
+    match st {
+        .Intake => "Intake",
+        .Discovery => "Discovery",
+        .ReuseAudit => "ReuseAudit",
+        .Architecture => "Architecture",
+        .PlanGate => "PlanGate",
+        .Build => "Build",
+        .Done => "Done",
+        .Blocked => "Blocked",
+        .Failed => "Failed",
+        .Removed => "Removed",
+    }
+}
+
+pub fn Stage.from_str(s: str) -> Option<Stage> {
+    match s {
+        "Intake" => .Some(.Intake),
+        "Discovery" => .Some(.Discovery),
+        "ReuseAudit" => .Some(.ReuseAudit),
+        "Architecture" => .Some(.Architecture),
+        "PlanGate" => .Some(.PlanGate),
+        "Build" => .Some(.Build),
+        "Done" => .Some(.Done),
+        "Blocked" => .Some(.Blocked),
+        "Failed" => .Some(.Failed),
+        "Removed" => .Some(.Removed),
+        _ => .None,
+    }
+}
+
+pub fn Stage.is_terminal(st: Stage) -> bool {
+    match st {
+        .Done | .Failed | .Removed => true,
+        _ => false,
+    }
+}
+
+pub fn Stage.is_stopped(st: Stage) -> bool {
+    match st {
+        .Done | .Blocked | .Failed | .Removed => true,
+        _ => false,
+    }
+}
+
+@derive(std.Eq, std.Hash, std.Json)
+pub enum Actor {
+    Agent,
+    Human,
+}
+
+pub fn Actor.name(a: Actor) -> str {
+    match a {
+        .Agent => "agent",
+        .Human => "human",
+    }
+}
+
+pub fn Actor.from_str(s: str) -> Option<Actor> {
+    let lower = std.text.trim(s).lower()
+    if lower == "human" { .Some(.Human) }
+    else if lower == "agent" { .Some(.Agent) }
+    else { .None }
+}
+
+@derive(std.Eq, std.Hash, std.Json)
+pub enum ReuseVerdict {
+    Reuse,
+    Extend,
+    BuildNew,
+}
+
+pub fn ReuseVerdict.name(v: ReuseVerdict) -> str {
+    match v {
+        .Reuse => "reuse",
+        .Extend => "extend",
+        .BuildNew => "build_new",
+    }
+}
+
+pub fn ReuseVerdict.from_str(s: str) -> Option<ReuseVerdict> {
+    let lower = std.text.trim(s).lower()
+    if lower == "reuse" { .Some(.Reuse) }
+    else if lower == "extend" { .Some(.Extend) }
+    else if lower == "build_new" || lower == "buildnew" { .Some(.BuildNew) }
+    else { .None }
+}
+
+@derive(std.Eq, std.Hash, std.Json)
+pub enum EvidenceKind {
+    SelfReported,
+    Computed,
+}
+
+pub fn EvidenceKind.name(e: EvidenceKind) -> str {
+    match e {
+        .SelfReported => "self_reported",
+        .Computed => "computed",
+    }
+}
+
+pub fn EvidenceKind.from_str(s: str) -> Option<EvidenceKind> {
+    let lower = std.text.trim(s).lower()
+    if lower == "computed" { .Some(.Computed) }
+    else if lower == "self_reported" || lower == "selfreported" { .Some(.SelfReported) }
+    else { .None }
+}
+
+@derive(std.Eq, std.Json)
+pub struct Refusal {
+    pub reason: str,
+    pub next_allowed: str,
+}
+
+@derive(std.Eq, std.Hash, std.Json)
+pub struct StoryState {
+    pub stage: Stage,
+    pub resume_stage: Stage,
+    pub plan_mode: PlanGateMode,
+    pub g0_passed: bool,
+    pub g1_passed: bool,
+    pub g2_passed: bool,
+    pub plan_approved: bool,
+    pub approved_by_agent: bool,
+    pub build_done: bool,
+    pub verify_failures: u64,
+    pub review_rejections: u64,
+    pub max_verify_failures: u64,
+    pub max_review_rejections: u64,
+    pub decision_flagged: bool,
+}
+
+pub fn StoryState.initial(plan_mode: PlanGateMode, max_verify_failures: u64, max_review_rejections: u64) -> StoryState {
+    StoryState {
+        stage: .Intake,
+        resume_stage: .Intake,
+        plan_mode: plan_mode.clone(),
+        g0_passed: false,
+        g1_passed: false,
+        g2_passed: false,
+        plan_approved: false,
+        approved_by_agent: false,
+        build_done: false,
+        verify_failures: 0,
+        review_rejections: 0,
+        max_verify_failures,
+        max_review_rejections,
+        decision_flagged: false,
+    }
+}
+
+pub fn StoryState.next_allowed_hint(s: StoryState) -> str {
+    match s.stage {
+        .Intake => "Start G0 discovery (factory_discovery_submit).",
+        .Discovery => "Submit G0 discovery with >=1 acceptance criterion, 0 open blocking questions, and required checklist answers (factory_discovery_submit).",
+        .ReuseAudit => "Submit G1 reuse audit with verdict (reuse|extend|build_new), evidence or justification, and required checklist answers (factory_reuse_audit_submit).",
+        .Architecture => "Submit G2 architecture with chosen option, >=1 alternative, task list, and required checklist answers (factory_architecture_submit).",
+        .PlanGate => match s.plan_mode {
+            .Human => "Await explicit human approval via operator CLI (blood_factory approve --actor human) or --allow-mcp-human MCP.",
+            .Auto => "Approve plan automatically or by human (factory_plan_approve).",
+        },
+        .Build => "Run build kernel verification and review until Done, or remove the story.",
+        .Blocked => "Story is Blocked after hitting the failure limit; a human must review and unblock it.",
+        .Done => "Story is Done (terminal); no further transitions allowed.",
+        .Failed => "Story is Failed (terminal); no further transitions allowed.",
+        .Removed => "Story is Removed (terminal); no further transitions allowed.",
+    }
+}
+
+@derive(std.Eq)
+pub enum StepOutcome {
+    Accepted(StoryState),
+    Refused(Refusal),
+}
+
+@derive(std.Eq, std.Hash)
+pub enum SdlcEvent {
+    StartDiscovery,
+    PassDiscovery,
+    PassReuseAudit,
+    PassArchitecture,
+    ApprovePlan(Actor),
+    GateFail,
+    VerifyFail,
+    ReviewReject,
+    BuildComplete,
+    BuildFail,
+    Unblock(Actor),
+    Remove,
+}
+
+pub fn SdlcEvent.name(ev: SdlcEvent) -> str {
+    match ev {
+        .StartDiscovery => "StartDiscovery",
+        .PassDiscovery => "PassDiscovery",
+        .PassReuseAudit => "PassReuseAudit",
+        .PassArchitecture => "PassArchitecture",
+        .ApprovePlan(.Human) => "ApprovePlan(Human)",
+        .ApprovePlan(.Agent) => "ApprovePlan(Agent)",
+        .GateFail => "GateFail",
+        .VerifyFail => "VerifyFail",
+        .ReviewReject => "ReviewReject",
+        .BuildComplete => "BuildComplete",
+        .BuildFail => "BuildFail",
+        .Unblock(.Human) => "Unblock(Human)",
+        .Unblock(.Agent) => "Unblock(Agent)",
+        .Remove => "Remove",
+    }
+}
+
+/// Real SDLC step function. Pure: on any illegal transition it returns Refused without mutating state.
+pub fn sdlc_step(s: StoryState, ev: SdlcEvent) -> StepOutcome {
+    let hint = s.next_allowed_hint()
+    match ev {
+        .StartDiscovery => {
+            if s.stage != .Intake {
+                return .Refused(Refusal { reason: "cannot start discovery from stage ${s.stage.name()}", next_allowed: hint })
+            }
+            .Accepted(StoryState { stage: .Discovery, ..s.clone() })
+        }
+        .PassDiscovery => {
+            if s.stage != .Discovery {
+                return .Refused(Refusal { reason: "G0 discovery requires stage Discovery, currently ${s.stage.name()}", next_allowed: hint })
+            }
+            .Accepted(StoryState { stage: .ReuseAudit, g0_passed: true, verify_failures: 0, ..s.clone() })
+        }
+        .PassReuseAudit => {
+            if s.stage != .ReuseAudit {
+                return .Refused(Refusal { reason: "G1 reuse audit requires stage ReuseAudit, currently ${s.stage.name()}", next_allowed: hint })
+            }
+            if !s.g0_passed {
+                return .Refused(Refusal { reason: "G1 reuse audit blocked: G0 discovery has not passed", next_allowed: hint })
+            }
+            .Accepted(StoryState { stage: .Architecture, g1_passed: true, verify_failures: 0, ..s.clone() })
+        }
+        .PassArchitecture => {
+            if s.stage != .Architecture {
+                return .Refused(Refusal { reason: "G2 architecture requires stage Architecture, currently ${s.stage.name()}", next_allowed: hint })
+            }
+            if !s.g0_passed || !s.g1_passed {
+                return .Refused(Refusal { reason: "G2 architecture blocked: G0 and G1 must pass first", next_allowed: hint })
+            }
+            .Accepted(StoryState { stage: .PlanGate, g2_passed: true, verify_failures: 0, ..s.clone() })
+        }
+        .ApprovePlan(actor) => {
+            if s.stage != .PlanGate {
+                return .Refused(Refusal { reason: "plan approval requires stage PlanGate, currently ${s.stage.name()}", next_allowed: hint })
+            }
+            if !s.g0_passed || !s.g1_passed || !s.g2_passed {
+                return .Refused(Refusal { reason: "cannot approve plan before G0, G1, and G2 have passed", next_allowed: hint })
+            }
+            if s.plan_mode == .Human && actor == .Agent {
+                return .Refused(Refusal {
+                    reason: "plan gate is in Human mode: an agent cannot auto-approve the plan",
+                    next_allowed: "Request explicit human approval via operator CLI (blood_factory approve) or human-authorized MCP.",
+                })
+            }
+            .Accepted(StoryState { stage: .Build, plan_approved: true, approved_by_agent: actor == .Agent, ..s.clone() })
+        }
+        .GateFail => {
+            if s.stage != .Discovery && s.stage != .ReuseAudit && s.stage != .Architecture {
+                return .Refused(Refusal { reason: "gate failure only applies in Discovery, ReuseAudit, or Architecture, currently ${s.stage.name()}", next_allowed: hint })
+            }
+            let next_vf = s.verify_failures + 1
+            if next_vf >= s.max_verify_failures {
+                .Accepted(StoryState { stage: .Blocked, resume_stage: s.stage.clone(), verify_failures: next_vf, ..s.clone() })
+            } else {
+                .Accepted(StoryState { verify_failures: next_vf, ..s.clone() })
+            }
+        }
+        .VerifyFail => {
+            if s.stage != .Build {
+                return .Refused(Refusal { reason: "verify failure only applies in Build, currently ${s.stage.name()}", next_allowed: hint })
+            }
+            let next_vf = s.verify_failures + 1
+            let total_lim = if s.max_verify_failures >= s.max_review_rejections { s.max_verify_failures } else { s.max_review_rejections }
+            if next_vf >= s.max_verify_failures || (next_vf + s.review_rejections) >= total_lim {
+                .Accepted(StoryState { stage: .Blocked, resume_stage: .Build, verify_failures: next_vf, ..s.clone() })
+            } else {
+                .Accepted(StoryState { verify_failures: next_vf, ..s.clone() })
+            }
+        }
+        .ReviewReject => {
+            if s.stage != .Build {
+                return .Refused(Refusal { reason: "review rejection only applies in Build, currently ${s.stage.name()}", next_allowed: hint })
+            }
+            let next_rr = s.review_rejections + 1
+            let total_lim = if s.max_verify_failures >= s.max_review_rejections { s.max_verify_failures } else { s.max_review_rejections }
+            if next_rr >= s.max_review_rejections || (s.verify_failures + next_rr) >= total_lim {
+                .Accepted(StoryState { stage: .Blocked, resume_stage: .Build, review_rejections: next_rr, ..s.clone() })
+            } else {
+                .Accepted(StoryState { review_rejections: next_rr, ..s.clone() })
+            }
+        }
+        .BuildComplete => {
+            if s.stage != .Build {
+                return .Refused(Refusal { reason: "build completion requires stage Build, currently ${s.stage.name()}", next_allowed: hint })
+            }
+            if !s.g0_passed || !s.g1_passed || !s.g2_passed || !s.plan_approved {
+                return .Refused(Refusal { reason: "cannot finish story without G0, G1, G2, and PlanGate", next_allowed: hint })
+            }
+            .Accepted(StoryState { stage: .Done, build_done: true, ..s.clone() })
+        }
+        .BuildFail => {
+            if s.stage != .Build {
+                return .Refused(Refusal { reason: "build failure requires stage Build, currently ${s.stage.name()}", next_allowed: hint })
+            }
+            .Accepted(StoryState { stage: .Failed, ..s.clone() })
+        }
+        .Unblock(actor) => {
+            if s.stage != .Blocked {
+                return .Refused(Refusal { reason: "unblock requires stage Blocked, currently ${s.stage.name()}", next_allowed: hint })
+            }
+            if actor != .Human {
+                return .Refused(Refusal {
+                    reason: "only a human can unblock a Blocked story",
+                    next_allowed: "Ask a human operator to review the failures and unblock the story.",
+                })
+            }
+            .Accepted(StoryState {
+                stage: s.resume_stage.clone(),
+                verify_failures: 0,
+                review_rejections: 0,
+                decision_flagged: false,
+                ..s.clone()
+            })
+        }
+        .Remove => {
+            if s.stage.is_terminal() {
+                return .Refused(Refusal { reason: "story is already terminal (${s.stage.name()})", next_allowed: hint })
+            }
+            .Accepted(StoryState { stage: .Removed, ..s.clone() })
+        }
+    }
+}
+
+// ============================================================================
+// Rich payload validation for G0 / G1 / G2 / PlanGate
+// ============================================================================
+
+@derive(std.Json)
+pub struct DiscoveryInput {
+    pub acceptance_criteria: Vec<str>,
+    pub open_blocking_questions: Vec<str>,
+    pub checklist: Vec<ChecklistAnswer>,
+    pub evidence: EvidenceKind,
+}
+
+@derive(std.Json)
+pub struct ReuseAuditInput {
+    pub verdict: ReuseVerdict,
+    pub evidence_paths: Vec<str>,
+    pub justification: str,
+    pub checklist: Vec<ChecklistAnswer>,
+    pub evidence: EvidenceKind,
+}
+
+@derive(std.Json)
+pub struct ArchitectureInput {
+    pub chosen_option: str,
+    pub alternatives: Vec<str>,
+    pub tasks: Vec<str>,
+    pub checklist: Vec<ChecklistAnswer>,
+    pub evidence: EvidenceKind,
+}
+
+priv fn count_non_empty(xs: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for x in xs {
+        if std.text.trim(x).len() > 0 { n += 1 }
+    }
+    n
+}
+
+pub fn apply_discovery(s: StoryState, input: DiscoveryInput, pack: MethodologyPack) -> StepOutcome {
+    if s.stage != .Discovery {
+        return .Refused(Refusal {
+            reason: "G0 discovery requires stage Discovery, currently ${s.stage.name()}",
+            next_allowed: s.next_allowed_hint(),
+        })
+    }
+    if count_non_empty(input.acceptance_criteria) < 1 {
+        return .Refused(Refusal {
+            reason: "G0 discovery refused: at least 1 non-empty acceptance criterion is required",
+            next_allowed: "Add concrete acceptance_criteria and resubmit factory_discovery_submit.",
+        })
+    }
+    if count_non_empty(input.open_blocking_questions) > 0 {
+        return .Refused(Refusal {
+            reason: "G0 discovery refused: open blocking questions must be resolved before passing G0",
+            next_allowed: "Resolve all open_blocking_questions (or record a decision with fallback) and resubmit factory_discovery_submit.",
+        })
+    }
+    if validate_checklist(pack.discovery, input.checklist) is .Some(err) {
+        return .Refused(Refusal {
+            reason: "G0 discovery refused: ${err}",
+            next_allowed: "Provide non-empty answers for all required discovery checklist items (see factory_pack_get) and resubmit.",
+        })
+    }
+    sdlc_step(s, .PassDiscovery)
+}
+
+pub fn apply_reuse_audit(s: StoryState, input: ReuseAuditInput, pack: MethodologyPack) -> StepOutcome {
+    if s.stage != .ReuseAudit {
+        return .Refused(Refusal {
+            reason: "G1 reuse audit requires stage ReuseAudit, currently ${s.stage.name()}",
+            next_allowed: s.next_allowed_hint(),
+        })
+    }
+    match input.verdict {
+        .Reuse | .Extend => {
+            if count_non_empty(input.evidence_paths) < 1 {
+                return .Refused(Refusal {
+                    reason: "G1 reuse audit refused: verdict '${input.verdict.name()}' requires at least one concrete evidence path",
+                    next_allowed: "Provide existing repo file paths in evidence_paths and resubmit factory_reuse_audit_submit.",
+                })
+            }
+        }
+        .BuildNew => {
+            if std.text.trim(input.justification).len() == 0 {
+                return .Refused(Refusal {
+                    reason: "G1 reuse audit refused: verdict 'build_new' requires a non-empty justification",
+                    next_allowed: "Explain why existing code cannot be reused or extended in justification and resubmit factory_reuse_audit_submit.",
+                })
+            }
+        }
+    }
+    if validate_checklist(pack.reuse_audit, input.checklist) is .Some(err) {
+        return .Refused(Refusal {
+            reason: "G1 reuse audit refused: ${err}",
+            next_allowed: "Provide non-empty answers for all required reuse_audit checklist items (see factory_pack_get) and resubmit.",
+        })
+    }
+    sdlc_step(s, .PassReuseAudit)
+}
+
+pub fn apply_architecture(s: StoryState, input: ArchitectureInput, pack: MethodologyPack) -> StepOutcome {
+    if s.stage != .Architecture {
+        return .Refused(Refusal {
+            reason: "G2 architecture requires stage Architecture, currently ${s.stage.name()}",
+            next_allowed: s.next_allowed_hint(),
+        })
+    }
+    if std.text.trim(input.chosen_option).len() == 0 {
+        return .Refused(Refusal {
+            reason: "G2 architecture refused: chosen_option cannot be empty",
+            next_allowed: "Specify chosen_option and resubmit factory_architecture_submit.",
+        })
+    }
+    if count_non_empty(input.alternatives) < 1 {
+        return .Refused(Refusal {
+            reason: "G2 architecture refused: at least one considered alternative must be recorded (ADR-style)",
+            next_allowed: "Add at least one entry to alternatives and resubmit factory_architecture_submit.",
+        })
+    }
+    if count_non_empty(input.tasks) < 1 {
+        return .Refused(Refusal {
+            reason: "G2 architecture refused: task list must contain at least one concrete task",
+            next_allowed: "Add concrete tasks and resubmit factory_architecture_submit.",
+        })
+    }
+    if validate_checklist(pack.architecture, input.checklist) is .Some(err) {
+        return .Refused(Refusal {
+            reason: "G2 architecture refused: ${err}",
+            next_allowed: "Provide non-empty answers for all required architecture checklist items (see factory_pack_get) and resubmit.",
+        })
+    }
+    sdlc_step(s, .PassArchitecture)
+}
+
+// ============================================================================
+// pkg/verify declarative model, invariants, and fail-first mutation bugs
+// ============================================================================
+
+@derive(std.Eq, std.Hash)
+pub enum SdlcAction {
+    StartDiscovery,
+    PassDiscovery,
+    PassReuseAudit,
+    PassArchitecture,
+    ApprovePlanHuman,
+    ApprovePlanAgent,
+    GateFail,
+    VerifyFail,
+    ReviewReject,
+    BuildComplete,
+    BuildFail,
+    UnblockHuman,
+    UnblockAgent,
+    Remove,
+}
+
+pub fn SdlcAction.event(a: SdlcAction) -> SdlcEvent {
+    match a {
+        .StartDiscovery => .StartDiscovery,
+        .PassDiscovery => .PassDiscovery,
+        .PassReuseAudit => .PassReuseAudit,
+        .PassArchitecture => .PassArchitecture,
+        .ApprovePlanHuman => .ApprovePlan(.Human),
+        .ApprovePlanAgent => .ApprovePlan(.Agent),
+        .GateFail => .GateFail,
+        .VerifyFail => .VerifyFail,
+        .ReviewReject => .ReviewReject,
+        .BuildComplete => .BuildComplete,
+        .BuildFail => .BuildFail,
+        .UnblockHuman => .Unblock(.Human),
+        .UnblockAgent => .Unblock(.Agent),
+        .Remove => .Remove,
+    }
+}
+
+pub fn all_sdlc_actions() -> Vec<SdlcAction> {
+    [
+        .StartDiscovery,
+        .PassDiscovery,
+        .PassReuseAudit,
+        .PassArchitecture,
+        .ApprovePlanHuman,
+        .ApprovePlanAgent,
+        .GateFail,
+        .VerifyFail,
+        .ReviewReject,
+        .BuildComplete,
+        .BuildFail,
+        .UnblockHuman,
+        .UnblockAgent,
+        .Remove,
+    ]
+}
+
+@derive(std.Eq)
+pub enum SdlcBug {
+    None,
+    /// Mutant 1: allows Discovery to jump straight to Architecture, skipping G1 ReuseAudit.
+    SkipReuseAudit,
+    /// Mutant 2: allows Agent to auto-approve PlanGate even in Human mode.
+    AutoApproveInHumanMode,
+    /// Mutant 3: ReviewReject in Build increments past max_failures without blocking.
+    UnboundedReviewRounds,
+    /// Mutant 4: a refused action mutates state (tested in refusal-immutability gate).
+    RefusalMutatesState,
+}
+
+@derive(std.Eq)
+pub struct SdlcModel {
+    pub plan_mode: PlanGateMode,
+    pub max_failures: u64,
+    /// Optional separate review-rejection limit; `.None` means equal to `max_failures`.
+    pub max_review_rejections: Option<u64>,
+    pub bug: SdlcBug,
+}
+
+@derive(std.Eq, std.Hash)
+pub enum SdlcPred {
+    Stopped,
+}
+
+@derive(std.Eq, std.Hash)
+pub enum SdlcLaw {
+    Progress,
+}
+
+/// Declarative spec transition for pkg/verify.
+pub fn sdlc_spec_step(m: SdlcModel, s: StoryState, a: SdlcAction) -> Option<StoryState> {
+    match a {
+        .PassDiscovery => {
+            if s.stage == .Discovery {
+                if m.bug == .SkipReuseAudit {
+                    return .Some(StoryState { stage: .Architecture, g0_passed: true, ..s.clone() })
+                }
+                return .Some(StoryState { stage: .ReuseAudit, g0_passed: true, verify_failures: 0, ..s.clone() })
+            }
+            .None
+        }
+        .PassArchitecture => {
+            if s.stage == .Architecture {
+                if m.bug == .SkipReuseAudit {
+                    return .Some(StoryState { stage: .PlanGate, g2_passed: true, verify_failures: 0, ..s.clone() })
+                }
+                if s.g0_passed && s.g1_passed {
+                    return .Some(StoryState { stage: .PlanGate, g2_passed: true, verify_failures: 0, ..s.clone() })
+                }
+            }
+            .None
+        }
+        .ApprovePlanAgent => {
+            if s.stage == .PlanGate && s.g0_passed && s.g2_passed {
+                if m.bug == .AutoApproveInHumanMode {
+                    return .Some(StoryState { stage: .Build, plan_approved: true, approved_by_agent: true, ..s.clone() })
+                }
+                if s.g1_passed && s.plan_mode == .Auto {
+                    return .Some(StoryState { stage: .Build, plan_approved: true, approved_by_agent: true, ..s.clone() })
+                }
+            }
+            .None
+        }
+        .ApprovePlanHuman => {
+            if s.stage == .PlanGate && s.g0_passed && s.g2_passed {
+                if m.bug == .SkipReuseAudit || s.g1_passed {
+                    return .Some(StoryState { stage: .Build, plan_approved: true, ..s.clone() })
+                }
+            }
+            .None
+        }
+        .ReviewReject => {
+            if s.stage == .Build {
+                if m.bug == .UnboundedReviewRounds {
+                    if s.review_rejections <= s.max_review_rejections {
+                        return .Some(StoryState { review_rejections: s.review_rejections + 1, ..s.clone() })
+                    }
+                    return .None
+                }
+                let next_rr = s.review_rejections + 1
+                let total_lim = if s.max_verify_failures >= s.max_review_rejections { s.max_verify_failures } else { s.max_review_rejections }
+                if next_rr >= s.max_review_rejections || (s.verify_failures + next_rr) >= total_lim {
+                    return .Some(StoryState { stage: .Blocked, resume_stage: .Build, review_rejections: next_rr, ..s.clone() })
+                } else {
+                    return .Some(StoryState { review_rejections: next_rr, ..s.clone() })
+                }
+            }
+            .None
+        }
+        _ => {
+            match sdlc_step(s, a.event()) {
+                .Accepted(next) => .Some(next),
+                .Refused(_) => .None,
+            }
+        }
+    }
+}
+
+/// Core SDLC safety invariants checked in every reachable state.
+pub fn sdlc_invariants(s: StoryState, mut broken: Vec<str>) {
+    if s.stage == .Build || s.stage == .Done {
+        if !s.g0_passed { broken.push("build_without_g0_discovery") }
+        if !s.g1_passed { broken.push("build_without_g1_reuse_audit") }
+        if !s.g2_passed { broken.push("build_without_g2_architecture") }
+        if !s.plan_approved { broken.push("build_without_plan_gate") }
+    }
+    if s.stage == .Done && !s.build_done {
+        broken.push("done_without_build_complete")
+    }
+    if s.plan_mode == .Human && s.approved_by_agent {
+        broken.push("agent_auto_approved_in_human_mode")
+    }
+    let total_lim = if s.max_verify_failures >= s.max_review_rejections { s.max_verify_failures } else { s.max_review_rejections }
+    if s.verify_failures > s.max_verify_failures {
+        broken.push("verify_failures_exceeded_limit")
+    }
+    if s.review_rejections > s.max_review_rejections {
+        broken.push("review_rejections_exceeded_limit")
+    }
+    if (s.verify_failures + s.review_rejections) > total_lim {
+        broken.push("combined_failures_exceeded_limit")
+    }
+    if (s.stage == .Discovery || s.stage == .ReuseAudit || s.stage == .Architecture || s.stage == .Build) && (s.verify_failures >= s.max_verify_failures || s.review_rejections >= s.max_review_rejections || (s.verify_failures + s.review_rejections) >= total_lim) {
+        broken.push("build_not_blocked_at_failure_limit")
+    }
+    if s.stage == .Blocked && s.verify_failures < s.max_verify_failures && s.review_rejections < s.max_review_rejections && (s.verify_failures + s.review_rejections) < total_lim {
+        broken.push("blocked_without_hitting_failure_limit")
+    }
+}
+
+
+/// Strictly validates story IDs to prevent path traversal and shell/git-ref injection.
+/// Only ASCII [A-Za-z0-9_-], length 1..=64, starting with alphanumeric.
+pub fn is_valid_story_id(id: str) -> bool {
+    let bytes = std.bytes.of_str(id)
+    let n = bytes.len()
+    if n == 0 || n > 64 { return false }
+    let first = bytes[0]
+    let first_ok = (first >= 48u8 && first <= 57u8) || (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)
+    if !first_ok { return false }
+    for b in bytes {
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}

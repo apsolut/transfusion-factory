@@ -1,0 +1,23 @@
+/// Browser WASM simulator for Transfusion Factory's SDLC gate state machine.
+/// Compiles the real src/sdlc.blood transition and validation logic to wasm32-unknown-unknown.
+Package {
+    name: "blood_factory"
+    version: "0.3.1"
+    src: "src"
+    ffi: Ffi {
+        symbols: [
+            "sim_create",
+            "sim_destroy",
+            "sim_set_plan_mode",
+            "sim_submit_discovery",
+            "sim_submit_reuse",
+            "sim_submit_architecture",
+            "sim_approve_plan",
+            "sim_try_skip",
+            "sim_build_event",
+            "sim_unblock",
+            "sim_snapshot_len",
+            "sim_read_snapshot",
+        ]
+    }
+}

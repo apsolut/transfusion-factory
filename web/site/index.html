@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Transfusion Factory — Gated Software Factory in Blood</title>
+  <meta name="description" content="A gated SDLC software factory in a single Blood binary. AI agents propose; Blood enforces gates, runs real tests, pins reviewed code, and logs every decision." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23f43f5e' d='M16 3C16 3 6 14.5 6 21a10 10 0 0 0 20 0C26 14.5 16 3 16 3z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <span class="brand-drop" aria-hidden="true"></span>
+        <span>Transfusion Factory</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#simulator">Simulator</a>
+        <a href="#how-it-works">How it works</a>
+        <a href="#failures">Failure modes</a>
+        <a href="#three-doors">Three doors</a>
+        <a href="#proof">Proof</a>
+      </nav>
+      <span class="badge-private">Private repo<span class="hide-xs"> · apsolut/transfusion-factory</span></span>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- 1. HERO -->
+    <section class="hero">
+      <div class="container">
+        <div class="eyebrow">Anomaly's Blood 0.0.26 · Pre-Alpha Systems Lab</div>
+        <h1>Transfusion Factory</h1>
+        <p class="lead">
+          A feature request goes in. Verified, merged code comes out. AI agents propose — a single Blood binary enforces every gate, runs real tests, and records every decision.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#simulator">Try the live WASM simulator</a>
+          <a class="btn" href="#how-it-works">How the gates work</a>
+          <a class="btn" href="#proof">Trials &amp; 5 audit rounds</a>
+        </div>
+
+        <div class="stats-strip">
+          <div class="stat-card">
+            <div class="stat-value">~6,800 LOC</div>
+            <div class="stat-label">Single native Blood binary</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value">38.5 KB gz</div>
+            <div class="stat-label">Real gate engine in WASM</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value">39/39 + verify</div>
+            <div class="stat-label">Unit tests &amp; state-space proofs</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value">5 Audit Rounds</div>
+            <div class="stat-label">Independent claude + agy passes</div>
+          </div>
+        </div>
+
+        <div class="illustration-frame">
+          <img src="./assets/hero-factory-line.svg" alt="Transfusion Factory pipeline: Request through G0 Discovery, G1 Reuse Audit, G2 Architecture, Plan Gate, isolated Build worktree with code, real tests, and adversarial review, to Merged into main." />
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. INTERACTIVE WASM SIMULATOR -->
+    <section id="simulator">
+      <div class="container">
+        <div class="eyebrow">Interactive Blood → WebAssembly</div>
+        <h2>Live Gate State Machine Simulator</h2>
+        <p class="section-intro">
+          This runs the factory's real <code>src/sdlc.blood</code> transition and validation rules compiled directly to <code>wasm32-unknown-unknown</code>. Pick a preset or write your own request, submit or skip evidence, watch strikes accumulate to <strong>Blocked</strong>, and test human-only unblocking. No backend and no AI agents run here.
+        </p>
+
+        <div class="sim-shell">
+          <div class="sim-meta-bar">
+            <span id="wasm-status" class="wasm-pill loading">
+              <span class="wasm-dot"></span>Loading Blood WASM module…
+            </span>
+            <div class="sim-controls-top">
+              <div class="mode-toggle" role="group" aria-label="Plan gate mode">
+                <button type="button" id="mode-human" class="active">PlanGate: human</button>
+                <button type="button" id="mode-auto">PlanGate: auto</button>
+              </div>
+              <button type="button" class="btn btn-sm" id="sim-reset">Reset story</button>
+            </div>
+          </div>
+
+          <div class="preset-row">
+            <div class="field" style="margin-bottom:0">
+              <label for="sim-request">Feature request</label>
+              <input type="text" id="sim-request" value="Add a --json flag to the CLI, with unit tests" />
+            </div>
+            <div class="preset-buttons" role="group" aria-label="Request presets">
+              <button type="button" class="btn btn-sm preset-btn active" data-preset="clear">Clear feature</button>
+              <button type="button" class="btn btn-sm preset-btn" data-preset="vague">Vague ("enterprise-ready")</button>
+              <button type="button" class="btn btn-sm preset-btn" data-preset="duplicate">Duplicate feature</button>
+            </div>
+          </div>
+
+          <div class="pipeline-track" aria-label="Story lifecycle stages">
+            <div class="stage-node" data-stage="Discovery">
+              <div class="stage-code">G0</div>
+              <div class="stage-name">Discovery</div>
+            </div>
+            <div class="stage-node" data-stage="ReuseAudit">
+              <div class="stage-code">G1</div>
+              <div class="stage-name">Reuse Audit</div>
+            </div>
+            <div class="stage-node" data-stage="Architecture">
+              <div class="stage-code">G2</div>
+              <div class="stage-name">Architecture</div>
+            </div>
+            <div class="stage-node stage-plan" data-stage="PlanGate">
+              <div class="stage-code">Gate</div>
+              <div class="stage-name">Plan Gate</div>
+            </div>
+            <div class="stage-node" data-stage="Build">
+              <div class="stage-code">Worktree</div>
+              <div class="stage-name">Build</div>
+            </div>
+            <div class="stage-node stage-done" data-stage="Done">
+              <div class="stage-code">Merged</div>
+              <div class="stage-name">Done</div>
+            </div>
+          </div>
+
+          <div class="side-states">
+            <div id="sim-strikes" class="strike-meter">Strikes (0/3)</div>
+            <span id="sim-stage-badge" class="status-pill">Stage: Discovery</span>
+          </div>
+
+          <div class="sim-grid">
+            <div>
+              <div id="sim-stage-panel" class="sim-panel"></div>
+              <div id="sim-outcome" class="outcome-banner ok" aria-live="polite"></div>
+            </div>
+            <div class="sim-panel">
+              <div class="panel-title">
+                <h3>Append-Only Decision Ledger</h3>
+                <span id="sim-ledger-count" class="tag">0 entries</span>
+              </div>
+              <div id="sim-ledger" class="ledger-list"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. HOW IT WORKS -->
+    <section id="how-it-works">
+      <div class="container">
+        <div class="eyebrow">Deterministic SDLC Harness</div>
+        <h2>How It Works: Gates &amp; Separation of Powers</h2>
+        <p class="section-intro">
+          Every story starts in <code>Intake</code>, pins a TOML methodology pack (<code>packs/default.toml</code>), and moves strictly forward through six stations. Both the story lifecycle and build loop are model-checked with Blood's built-in <code>verify.spec</code>.
+        </p>
+
+        <div class="gate-list">
+          <div class="gate-card">
+            <div class="gate-tag">G0 · Discovery</div>
+            <h3>What exactly is wanted?</h3>
+            <p>Requires ≥ 1 concrete acceptance criterion, zero open blocking questions, and required checklist answers.</p>
+          </div>
+          <div class="gate-card">
+            <div class="gate-tag">G1 · Reuse Audit</div>
+            <h3>Does it already exist?</h3>
+            <p>Verdict of <code>reuse</code>, <code>extend</code>, or <code>build_new</code>, backed by verified repo file paths or a written justification.</p>
+          </div>
+          <div class="gate-card">
+            <div class="gate-tag">G2 · Architecture</div>
+            <h3>How will it be built?</h3>
+            <p>ADR-style chosen option, ≥ 1 evaluated alternative, concrete task list, named tests, and rollback plan.</p>
+          </div>
+          <div class="gate-card plan">
+            <div class="gate-tag">Plan Gate</div>
+            <h3>Go or no-go before coding</h3>
+            <p>In <code>human</code> mode, pauses for operator CLI approval. In <code>auto</code> mode, the factory approves.</p>
+          </div>
+          <div class="gate-card build">
+            <div class="gate-tag">Build · Git Worktree</div>
+            <h3>Code, real tests, review</h3>
+            <p>Isolated branch <code>factory/&lt;story-id&gt;</code>. Runs real <code>sh -c &lt;test_cmd&gt;</code> and cross-model review on the full diff.</p>
+          </div>
+          <div class="gate-card done">
+            <div class="gate-tag">Done · Verified Merge</div>
+            <h3>Pinned tree to main</h3>
+            <p>Pins the reviewed tree, merges into a clean <code>main</code>, and re-runs the computed test gate on <code>main</code>.</p>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="card card-amber">
+            <h3>Claude proposes</h3>
+            <p>Read-only for G0 Discovery, G1 Reuse Audit, and G2 Architecture; edits files only inside the isolated Build worktree. Swappable in <code>factory.toml</code>.</p>
+          </div>
+          <div class="card card-violet">
+            <h3>Agy reviews adversarially</h3>
+            <p>A separate model inspects the full <code>git diff &lt;base_sha&gt;</code> and real test output read-only. Rejections loop back to the coder with concrete feedback.</p>
+          </div>
+          <div class="card card-red">
+            <h3>Blood enforces &amp; logs</h3>
+            <p>One compiled binary owns stage order, refusal messages, failure limits, computed test execution, git merges, and the append-only SQLite ledger.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. WHAT HAPPENS WHEN IT GOES WRONG -->
+    <section id="failures">
+      <div class="container">
+        <div class="eyebrow">Safety &amp; Recovery</div>
+        <h2>What Happens When Things Go Wrong</h2>
+        <p class="section-intro">
+          Refusals never mutate state — every rejected action returns a structured <code>Refusal { reason, next_allowed }</code> and leaves a trace in the SQLite ledger.
+        </p>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>3 Strikes → Blocked (Human-Only Unblock)</h3>
+            <p>Three refused submissions at G0, G1, or G2 — or hitting the combined test-failure / review-rejection limit in Build — stops the story in <strong>Blocked</strong>. MCP callers cannot pose as a human; only the operator CLI can unblock it back to <code>resume_stage</code>.</p>
+          </div>
+          <div class="card">
+            <h3>Tests Are Run, Never Claimed</h3>
+            <p>Agent answers are stored as <code>self_reported</code>. Only test commands executed by the factory itself are stored as <code>computed</code> (with <code>BLOOD_NO_VERDICT_CACHE=1</code> for Blood repos). Empty test commands are refused.</p>
+          </div>
+          <div class="card">
+            <h3>Pinned Repo &amp; Pinned Reviewed Tree</h3>
+            <p>Once a plan is approved, the repository path is canonicalized and pinned. Before merge, the factory verifies the worktree matches the exact tree <code>agy</code> approved and that <code>main</code> is clean.</p>
+          </div>
+          <div class="card">
+            <h3>Ledger-Safe Rollback on Merged Failure</h3>
+            <p>If <code>MERGED_TEST_GATE</code> fails on <code>main</code> (or a DB write fails post-merge), the factory resets <code>main</code> back to its pre-merge commit while backing up and restoring the SQLite ledger — and skips reset if concurrent edits landed on <code>main</code>.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. THREE DOORS -->
+    <section id="three-doors">
+      <div class="container">
+        <div class="eyebrow">One Binary · Three Interfaces</div>
+        <h2>Three Doors, One Factory</h2>
+        <p class="section-intro">
+          Whether an MCP client drives each gate tool-by-tool, the CLI runs autonomously, or Docker wraps the stack for Windows, the exact same Blood rules and SQLite ledger apply.
+        </p>
+
+        <div class="illustration-frame" style="margin-bottom:24px">
+          <img src="./assets/three-doors.svg" alt="Three doors into Transfusion Factory: MCP client, Autonomous run, and Docker, all feeding the same Blood core and SQLite ledger." />
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <h3>1. MCP Server (12 tools)</h3>
+            <p>Hardened stdio JSON-RPC 2.0 server for Claude Code or Cursor. Human actor over MCP is refused by default.</p>
+            <pre><code>{
+  "mcpServers": {
+    "transfusion-factory": {
+      "command": "/path/to/blood_factory",
+      "args": ["mcp", "--db", "factory.db"]
+    }
+  }
+}</code></pre>
+          </div>
+          <div class="card">
+            <h3>2. Autonomous CLI</h3>
+            <p>Runs discovery, reuse audit, architecture, and build end-to-end, with operator <code>approve</code>, <code>unblock</code>, and <code>resume</code>.</p>
+            <pre><code>./blood_factory run \
+  --repo /path/to/repo \
+  --story-id STORY-1 \
+  --request "Add --json flag"
+
+./blood_factory resume \
+  --repo /path/to/repo --story-id STORY-1</code></pre>
+          </div>
+          <div class="card">
+            <h3>3. Docker (Windows / Mac / Linux)</h3>
+            <p>Runs identically on Windows via Docker Desktop in stdio MCP mode or token-protected localhost HTTP mode.</p>
+            <pre><code>docker compose --profile http up -d --build
+# Endpoint (localhost only, Bearer token):
+# http://127.0.0.1:8765/transfusion-factory/mcp</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. PROOF -->
+    <section id="proof">
+      <div class="container">
+        <div class="eyebrow">Real Repos · Real Agents · Independent Audits</div>
+        <h2>Proof: Trial Scoreboard &amp; 5 Audit Rounds</h2>
+        <p class="section-intro">
+          Tested on real git repositories across Node, Python, and Blood with headless <code>claude</code> and <code>agy</code> CLIs, then audited read-only over five adversarial rounds.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Trial</th>
+                <th>Project</th>
+                <th>Outcome</th>
+                <th>Tests on main</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>TRIAL-1</code></td>
+                <td>slugkit (Node)</td>
+                <td class="res-ok">Done · merged</td>
+                <td>15 / 15</td>
+              </tr>
+              <tr>
+                <td><code>TRIAL-2</code></td>
+                <td>mdtodo (Python)</td>
+                <td class="res-ok">Done · merged</td>
+                <td>9 / 9</td>
+              </tr>
+              <tr>
+                <td><code>TRIAL-3 / 3B / 3C</code></td>
+                <td>blood-stats (Blood)</td>
+                <td class="res-ok">Done · merged</td>
+                <td>5/5 → 7/7 → 11/11</td>
+              </tr>
+              <tr>
+                <td><code>TRIAL-4</code></td>
+                <td>"Make it enterprise-ready" (vague)</td>
+                <td class="res-block">Blocked at G0 (3 refusals)</td>
+                <td>Repo untouched</td>
+              </tr>
+              <tr>
+                <td><code>TRIAL-5B</code></td>
+                <td>blood-stats (paused at human PlanGate → <code>resume</code>)</td>
+                <td class="res-ok">Refused dirty main &amp; repo switch, then Done</td>
+                <td>20 / 20</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3 style="margin-bottom:12px">Five Independent Audit Rounds (claude + agy, read-only)</h3>
+        <div class="audit-grid">
+          <div class="audit-round fail">
+            <div class="audit-num">ROUND 1 · FAIL</div>
+            <p><strong>claude: 11 blocking findings</strong> — MCP caller posing as human, caller-chosen test command, shell injection via story IDs. All fixed.</p>
+          </div>
+          <div class="audit-round fail">
+            <div class="audit-num">ROUND 2 · MIXED</div>
+            <p><strong>agy: PASS · claude: 5 findings</strong> — empty test command, repo switch after approval, rollback safety, git timeouts. All fixed.</p>
+          </div>
+          <div class="audit-round fail">
+            <div class="audit-num">ROUND 3 · FAIL</div>
+            <p><strong>both: 2 new findings</strong> — clean-main tripped on <code>.blood-factory.db</code>; reviewed tree not pinned to merge. Both fixed.</p>
+          </div>
+          <div class="audit-round pass">
+            <div class="audit-num">ROUND 4 · PASS</div>
+            <p><strong>claude: PASS · agy: PASS</strong> — zero blocking issues across source, trial DBs, and smoke checks.</p>
+          </div>
+          <div class="audit-round pass">
+            <div class="audit-num">ROUND 5 · PASS</div>
+            <p><strong>claude: PASS · agy: PASS</strong> — verified CLI <code>resume</code>, ledger-safe rollback, and pack plan-gate mode.</p>
+          </div>
+        </div>
+        <p style="font-size:0.84rem;color:var(--text-muted);margin:0">
+          Checks: <code>blood check</code> ok · <code>blood test</code> 39/39 (main) + 3/3 (WASM sim) · MCP smoke 12/12 tools · guard smoke passes. Three small post-Round-5 rollback edge cases from Claude's non-blocking notes were fixed with unit tests and have not yet had a sixth audit round.
+        </p>
+      </div>
+    </section>
+
+    <!-- 7. HONEST PRE-ALPHA NOTE -->
+    <section id="pre-alpha">
+      <div class="container">
+        <div class="prealpha-box">
+          <div class="eyebrow" style="color:var(--amber)">Honest Safety Boundary</div>
+          <h2>Experiment, Not Production</h2>
+          <p style="margin:0;color:var(--text-muted);max-width:820px">
+            <a href="https://blood-lang.org/" target="_blank" rel="noopener noreferrer">Anomaly's Blood</a> (<code>0.0.26</code>) is early pre-alpha: its ownership checker has known gaps and its cryptography and TLS libraries are unaudited. Transfusion Factory is a systems lab experiment for exploring gated, agent-driven SDLC workflows. It uses <strong>zero Blood TLS or crypto</strong> — all external model calls delegate to authenticated local CLIs (<code>claude</code> and <code>agy</code>). Do not use it for mission-critical production backends.
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>Built by Aleksandar Perisic (<code>apsolut</code>) · Powered by Anomaly's Blood <code>0.0.26</code></div>
+      <div>Repository private for now (<code>apsolut/transfusion-factory</code>) · Zero external trackers or fonts</div>
+    </div>
+  </footer>
+
+  <script type="module" src="./sim.js"></script>
+</body>
+</html>

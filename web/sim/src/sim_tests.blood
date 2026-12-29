@@ -1,0 +1,93 @@
+/// Unit tests for the WASM simulator's SDLC gate logic.
+namespace blood_factory
+
+test "sim happy path reaches Done and records ledger" {
+    let h = sim_create(1u32, std.bytes.of_str("SIM-HAPPY").view_of(), std.bytes.of_str("Add --json flag to CLI").view_of())
+    assert(h != 0u64)
+    defer { let _ = sim_destroy(h) }
+
+    // G0 Discovery
+    let ok0 = sim_submit_discovery(
+        h,
+        std.bytes.of_str("CLI accepts --json and outputs valid JSON\nExit code 0 on success").view_of(),
+        std.bytes.of_str("").view_of(),
+        std.bytes.of_str("Automated unit test parses stdout JSON").view_of(),
+        std.bytes.of_str("No YAML or XML output formats").view_of(),
+        std.bytes.of_str("Empty input returns empty JSON array").view_of(),
+    )
+    assert(ok0 == 1u32)
+
+    // G1 Reuse Audit
+    let ok1 = sim_submit_reuse(
+        h,
+        1u32,
+        std.bytes.of_str("src/cli.blood").view_of(),
+        std.bytes.of_str("").view_of(),
+        std.bytes.of_str("Searched src/ with git ls-files").view_of(),
+        std.bytes.of_str("src/cli.blood already parses flags").view_of(),
+    )
+    assert(ok1 == 1u32)
+
+    // G2 Architecture
+    let ok2 = sim_submit_architecture(
+        h,
+        std.bytes.of_str("Extend CLI flag parser with --json mode").view_of(),
+        std.bytes.of_str("Separate subcommand json-export").view_of(),
+        std.bytes.of_str("Add --json flag\nSerialize output\nAdd unit tests").view_of(),
+        std.bytes.of_str("Compared flag vs subcommand").view_of(),
+        std.bytes.of_str("cli_json_flag_tests").view_of(),
+        std.bytes.of_str("Flag is opt-in; default output unchanged").view_of(),
+    )
+    assert(ok2 == 1u32)
+
+    // PlanGate (Auto mode -> agent approval succeeds)
+    let ok_plan = sim_approve_plan(h, 0u32)
+    assert(ok_plan == 1u32)
+
+    // BuildComplete -> Done
+    let ok_done = sim_build_event(h, 2u32)
+    assert(ok_done == 1u32)
+
+    let len = sim_snapshot_len(h)
+    assert(len > 50u32)
+}
+
+test "sim vague request blocks after 3 G0 refusals and only human can unblock" {
+    let h = sim_create(0u32, std.bytes.of_str("SIM-VAGUE").view_of(), std.bytes.of_str("Make it enterprise-ready").view_of())
+    assert(h != 0u64)
+    defer { let _ = sim_destroy(h) }
+
+    // 3 refusals at G0 (open blocking questions)
+    assert(sim_submit_discovery(h, std.bytes.of_str("Enterprise ready").view_of(), std.bytes.of_str("Which compliance standard?").view_of(), std.bytes.of_str("yes").view_of(), std.bytes.of_str("none").view_of(), std.bytes.of_str("").view_of()) == 0u32)
+    assert(sim_submit_discovery(h, std.bytes.of_str("Enterprise ready").view_of(), std.bytes.of_str("SSO or RBAC?").view_of(), std.bytes.of_str("yes").view_of(), std.bytes.of_str("none").view_of(), std.bytes.of_str("").view_of()) == 0u32)
+    assert(sim_submit_discovery(h, std.bytes.of_str("Enterprise ready").view_of(), std.bytes.of_str("Still undefined").view_of(), std.bytes.of_str("yes").view_of(), std.bytes.of_str("none").view_of(), std.bytes.of_str("").view_of()) == 0u32)
+
+    // Agent cannot unblock
+    assert(sim_unblock(h, 0u32) == 0u32)
+
+    // Human can unblock back to Discovery
+    assert(sim_unblock(h, 1u32) == 1u32)
+
+    // Now valid G0 passes
+    assert(sim_submit_discovery(h, std.bytes.of_str("Add audit log export").view_of(), std.bytes.of_str("").view_of(), std.bytes.of_str("Unit test checks CSV").view_of(), std.bytes.of_str("No SSO").view_of(), std.bytes.of_str("").view_of()) == 1u32)
+}
+
+test "sim human plan gate refuses agent approval and illegal skips are refused" {
+    let h = sim_create(0u32, std.bytes.of_str("SIM-GUARD").view_of(), std.bytes.of_str("Add cache").view_of())
+    assert(h != 0u64)
+    defer { let _ = sim_destroy(h) }
+
+    // Cannot skip from Discovery to Architecture or Build
+    assert(sim_try_skip(h, 1u32) == 0u32)
+    assert(sim_try_skip(h, 3u32) == 0u32)
+
+    // Pass G0, G1, G2
+    assert(sim_submit_discovery(h, std.bytes.of_str("Cache hits < 1ms").view_of(), std.bytes.of_str("").view_of(), std.bytes.of_str("Bench test").view_of(), std.bytes.of_str("In-memory only").view_of(), std.bytes.of_str("").view_of()) == 1u32)
+    assert(sim_submit_reuse(h, 2u32, std.bytes.of_str("").view_of(), std.bytes.of_str("No existing cache module").view_of(), std.bytes.of_str("Searched repo").view_of(), std.bytes.of_str("No cache files").view_of()) == 1u32)
+    assert(sim_submit_architecture(h, std.bytes.of_str("LRU map").view_of(), std.bytes.of_str("FIFO ring").view_of(), std.bytes.of_str("Add LRU\nTest eviction").view_of(), std.bytes.of_str("LRU vs FIFO").view_of(), std.bytes.of_str("lru_tests").view_of(), std.bytes.of_str("Config flag disables").view_of()) == 1u32)
+
+    // Human plan gate refuses agent
+    assert(sim_approve_plan(h, 0u32) == 0u32)
+    // Human approves
+    assert(sim_approve_plan(h, 1u32) == 1u32)
+}
