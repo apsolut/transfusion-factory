@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif">
   <title id="t">Three doors into Transfusion Factory</title>
-  <desc id="d">Three entry doors lead to the same factory core. Door 1: an MCP client such as Claude Code or Cursor drives the 12 MCP tools over stdio. Door 2: the autonomous run command calls claude and agy itself. Door 3: Docker, coming soon, runs the same binary in a container. All three share one core of gates, build loop and SQLite ledger, and end with verified code merged into main.</desc>
+  <desc id="d">Three entry doors lead to the same factory core. Door 1: an MCP client such as Claude Code or Cursor drives the 12 MCP tools over stdio. Door 2: the autonomous run command calls claude and agy itself. Door 3: Docker runs the same binary in a container. All three share one core of gates, build loop and SQLite ledger, and end with verified code merged into main.</desc>
   <defs>
     <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#121a2b"/>
@@ -45,12 +45,12 @@
 
   <!-- Door 3 -->
   <g transform="translate(44 456)">
-    <rect width="300" height="80" rx="14" fill="#13243a" stroke="#60a5fa" stroke-width="2" stroke-dasharray="7 5"/>
+    <rect width="300" height="80" rx="14" fill="#13243a" stroke="#60a5fa" stroke-width="2"/>
     <circle cx="30" cy="30" r="16" fill="#60a5fa"/>
     <text x="30" y="36" font-size="17" font-weight="800" fill="#0c1e3a" text-anchor="middle">3</text>
     <text x="56" y="37" font-size="19" font-weight="700" fill="#dbeafe">Docker</text>
-    <rect x="222" y="16" width="64" height="22" rx="11" fill="#1e3a8a"/>
-    <text x="254" y="31" font-size="11" font-weight="700" fill="#bfdbfe" text-anchor="middle">SOON</text>
+    <rect x="210" y="16" width="76" height="22" rx="11" fill="#14532d"/>
+    <text x="248" y="31" font-size="11" font-weight="700" fill="#86efac" text-anchor="middle">READY</text>
     <text x="20" y="64" font-size="14" fill="#bfdbfe">Same binary in a container, handy on Windows.</text>
   </g>
 

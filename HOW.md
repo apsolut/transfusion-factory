@@ -241,7 +241,7 @@ You can read a story's trail with the MCP tools `factory_story_status` and `fact
 
 ## 6. How you use it
 
-![Three doors into the factory: MCP client, autonomous run, and Docker (coming soon)](docs/img/three-doors.png)
+![Three doors into the factory: MCP client, autonomous run, and Docker](docs/img/three-doors.png)
 
 First build the binary (needs Blood 0.0.26, plus `git`, `claude` and `agy` for real agent runs):
 
